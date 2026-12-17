@@ -75,7 +75,6 @@ pub fn play_feedback_sound_blocking(app: &AppHandle, sound_type: SoundType) {
 
 /// handy-voice: a session's start (`Start`) or end (`Stop`) beep, played
 /// even when audio feedback is off. Never used per utterance.
-#[allow(dead_code)] // called by the session worker in the next commit
 pub fn play_session_sound(app: &AppHandle, sound_type: SoundType, blocking: bool) {
     let settings = settings::get_settings(app);
     if !feedback_plays(settings.audio_feedback, true) {

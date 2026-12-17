@@ -1,0 +1,694 @@
+//! handy-voice: hands-free session mode.
+//!
+//! With `session_mode_enabled` and Toggle activation, a press starts a
+//! session instead of a single recording. One recording runs for the whole
+//! session; its sink cuts it into utterances at pauses, and one worker thread
+//! delivers each utterance, in order, through the normal pipeline
+//! (`deliver_capture`: history, hook, voice rules, paste). The next press ends
+//! the session and still pastes what was already said; cancel drops it.
+//!
+//! To the coordinator a session is one long `Recording`. Ending it is the
+//! normal `Stop`, and the pipeline stays `Processing` until the worker has
+//! drained, so a press during the drain is remembered exactly as today.
+
+use crate::actions::{self, deliver_capture, DeliveryContext, FinishGuard};
+use crate::audio_feedback::{play_session_sound, SoundType};
+use crate::audio_toolkit::audio::{OnsetProbe, Segment};
+use crate::audio_toolkit::segmenter::SegmenterConfig;
+use crate::audio_toolkit::VadPolicy;
+use crate::managers::audio::{
+    pad_short_recording, recording_notice_code, AudioRecordingManager, SessionCapture,
+};
+use crate::managers::history::HistoryManager;
+use crate::managers::transcription::TranscriptionManager;
+use crate::notices::{self, Notice, NoticeSource};
+use crate::overlay;
+use crate::settings::{get_settings, AppSettings, ShortcutActivation};
+use crate::shortcut;
+use crate::tray::{set_tray_state, TrayIconState};
+use crate::utils;
+use log::{debug, error, info, warn};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Instant;
+use tauri::{AppHandle, Manager};
+
+/// Detail of the notice raised when the focus guard holds an utterance back.
+pub(crate) const FOCUS_CHANGED: &str = "The focused window changed after you started speaking, \
+     so this was not pasted or sent. The text is in History.";
+
+/// How much of the text pasted into a window is kept for spacing decisions.
+const TAIL_CHARS: usize = 64;
+
+// ---------------------------------------------------------------------------
+// Pure decisions
+// ---------------------------------------------------------------------------
+
+/// Whether a press starts a session: session mode on and Toggle activation
+/// (owner decision 7). Push-to-talk and hold-or-toggle are never sessions.
+pub fn applies(settings: &AppSettings) -> bool {
+    session_applies(settings.session_mode_enabled, settings.shortcut_activation)
+}
+
+fn session_applies(enabled: bool, activation: ShortcutActivation) -> bool {
+    enabled && activation == ShortcutActivation::Toggle
+}
+
+fn segmenter_config(settings: &AppSettings) -> SegmenterConfig {
+    SegmenterConfig {
+        silence_ms: settings.session_silence_ms,
+        min_speech_ms: settings.session_min_speech_ms,
+        max_utterance_ms: settings.session_max_utterance_s.saturating_mul(1000),
+    }
+}
+
+/// The focus guard (owner decision 10): with the guard on, paste (and press
+/// Enter) only into the window that had focus when the utterance's speech
+/// began. An unknown window on either side blocks: never type into a window
+/// the user may not be looking at.
+fn focus_allows_paste(guard: bool, at_onset: Option<u64>, now: Option<u64>) -> bool {
+    if !guard {
+        return true;
+    }
+    matches!((at_onset, now), (Some(onset), Some(now)) if onset == now)
+}
+
+/// What this session last pasted into one window since that window's last
+/// submit (only its end, which is all spacing looks at).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LastPaste {
+    window: Option<u64>,
+    tail: String,
+}
+
+fn tail(text: &str) -> String {
+    let skip = text.chars().count().saturating_sub(TAIL_CHARS);
+    text.chars().skip(skip).collect()
+}
+
+/// What goes before `next` when it is pasted into `window` (owner decision
+/// 9, via the engine's `utterance_separator`). Nothing in a window this
+/// session has not pasted into yet.
+fn prefix_for(last: Option<&LastPaste>, window: Option<u64>, next: &str) -> &'static str {
+    match last {
+        Some(last) if last.window == window => {
+            voice_rules::utterance_separator(&last.tail, next, &voice_rules::Config::default())
+        }
+        _ => "",
+    }
+}
+
+/// One utterance as it reached the focused window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PastedText {
+    window: Option<u64>,
+    /// Exactly what was typed, separator and trailing space included.
+    text: String,
+    /// The submit key was pressed after it.
+    submitted: bool,
+}
+
+pub(crate) fn pasted_text(
+    text: String,
+    window: Option<u64>,
+    force_submit: bool,
+    settings: &AppSettings,
+) -> PastedText {
+    // The paste layer adds this space itself (`paste_as_configured`).
+    let text = if settings.append_trailing_space {
+        format!("{text} ")
+    } else {
+        text
+    };
+    PastedText {
+        window,
+        text,
+        submitted: force_submit || settings.auto_submit,
+    }
+}
+
+fn after_paste(last: Option<LastPaste>, pasted: &PastedText) -> LastPaste {
+    if pasted.submitted {
+        // The message went out; the next utterance starts a fresh one.
+        return LastPaste {
+            window: pasted.window,
+            tail: String::new(),
+        };
+    }
+    let before = match last {
+        Some(last) if last.window == pasted.window => last.tail,
+        _ => String::new(),
+    };
+    LastPaste {
+        window: pasted.window,
+        tail: tail(&(before + &pasted.text)),
+    }
+}
+
+/// What the paste thread does with one session utterance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PastePlan {
+    /// The focus guard holds it back: no paste, no submit key.
+    Blocked,
+    Paste {
+        prefix: &'static str,
+    },
+}
+
+/// What happened to one session utterance, sent back to the worker.
+#[derive(Debug, Default)]
+pub(crate) struct SessionReport {
+    pub(crate) pasted: Option<PastedText>,
+    /// A notice now shows on the overlay.
+    pub(crate) notice: bool,
+}
+
+/// How one session utterance's delivery differs from a normal recording's.
+pub(crate) struct SessionDelivery {
+    /// Foreground window when the utterance's speech began.
+    onset_window: Option<u64>,
+    focus_guard: bool,
+    last: Option<LastPaste>,
+    /// Makes the WAV name unique.
+    pub(crate) file_tag: String,
+    report: mpsc::Sender<SessionReport>,
+}
+
+impl SessionDelivery {
+    pub(crate) fn plan(&self, text: &str, window_now: Option<u64>) -> PastePlan {
+        if !focus_allows_paste(self.focus_guard, self.onset_window, window_now) {
+            return PastePlan::Blocked;
+        }
+        PastePlan::Paste {
+            prefix: prefix_for(self.last.as_ref(), window_now, text),
+        }
+    }
+
+    pub(crate) fn send(&self, report: SessionReport) {
+        let _ = self.report.send(report);
+    }
+}
+
+/// The worker's memory between utterances.
+#[derive(Debug, Default)]
+struct WorkerState {
+    last: Option<LastPaste>,
+}
+
+/// What the worker does once an utterance is delivered.
+#[derive(Debug, PartialEq, Eq)]
+struct AfterDelivery {
+    /// Leave the overlay alone: a notice is showing and will return to the
+    /// recording pill by itself.
+    notice_showing: bool,
+}
+
+impl WorkerState {
+    /// `None`: the delivery ended without a report (cancelled).
+    fn on_report(&mut self, report: Option<SessionReport>) -> AfterDelivery {
+        let Some(report) = report else {
+            return AfterDelivery {
+                notice_showing: false,
+            };
+        };
+        if let Some(pasted) = &report.pasted {
+            self.last = Some(after_paste(self.last.take(), pasted));
+        }
+        AfterDelivery {
+            notice_showing: report.notice,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The live session
+// ---------------------------------------------------------------------------
+
+/// State shared between a session's worker and its stop path.
+#[derive(Default)]
+struct Shared {
+    /// The microphone is still recording for this session.
+    listening: AtomicBool,
+    /// The last delivery left a notice on the overlay.
+    notice_showing: AtomicBool,
+}
+
+struct LiveSession {
+    id: u64,
+    binding_id: String,
+    /// Queues the final words at stop; the sink holds the other sender.
+    segments: mpsc::Sender<Segment>,
+    worker: JoinHandle<()>,
+    /// Foreground window at the latest speech onset, for the final words.
+    latest_onset: Arc<Mutex<Option<u64>>>,
+    shared: Arc<Shared>,
+    cancel_generation: u64,
+}
+
+static LIVE: Mutex<Option<LiveSession>> = Mutex::new(None);
+static SESSION_IDS: AtomicU64 = AtomicU64::new(0);
+
+fn live() -> MutexGuard<'static, Option<LiveSession>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts a session: overlay and start beep (whatever the overlay and audio
+/// feedback settings say), one recording with offline VAD and segmenting,
+/// and the worker. Runs on the coordinator thread as the `Start` effect.
+pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
+    let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
+    let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
+    let settings = get_settings(app);
+
+    actions::begin_recording_session();
+    set_tray_state(app, TrayIconState::Recording);
+    // Keep the model loaded between utterances even with "unload immediately".
+    tm.set_session_hold(true);
+    overlay::set_session_overlay(true);
+    utils::show_recording_overlay(app);
+
+    let (segments, received) = mpsc::channel();
+    let latest_onset = Arc::new(Mutex::new(None));
+    let probe: OnsetProbe = {
+        let latest = Arc::clone(&latest_onset);
+        Arc::new(move || {
+            let window = utils::foreground_window_id();
+            *latest.lock().unwrap_or_else(PoisonError::into_inner) = window;
+            window
+        })
+    };
+    let capture = SessionCapture {
+        config: segmenter_config(&settings),
+        segments: segments.clone(),
+        probe: Some(probe),
+    };
+    // Offline VAD: its short hangover is what the segmenter's silence counts on.
+    let readiness = match rm.try_start_session_recording(binding_id, VadPolicy::Offline, capture) {
+        Ok(readiness) => readiness,
+        Err(err) => {
+            warn!("Session did not start: {err:#}");
+            tm.set_session_hold(false);
+            overlay::set_session_overlay(false);
+            set_tray_state(app, TrayIconState::Idle);
+            notices::raise(
+                app,
+                Notice::new(recording_notice_code(&err), NoticeSource::Dictation)
+                    .with_detail(format!("{err:#}")),
+            );
+            return;
+        }
+    };
+
+    // Start beep on the first real audio, as a normal recording's chime.
+    let generation = readiness.generation();
+    {
+        let app = app.clone();
+        let rm = Arc::clone(&rm);
+        std::thread::spawn(move || {
+            if !readiness.wait() || !rm.is_recording_readiness_current(generation) {
+                return;
+            }
+            utils::emit_recording_ready(&app);
+            if rm.is_recording_readiness_current(generation) {
+                play_session_sound(&app, SoundType::Start, true);
+            }
+            if rm.is_recording_readiness_current(generation) {
+                rm.apply_mute();
+            }
+        });
+    }
+
+    let id = SESSION_IDS.fetch_add(1, Ordering::SeqCst) + 1;
+    let cancel_generation = rm.cancel_generation();
+    let shared = Arc::new(Shared {
+        listening: AtomicBool::new(true),
+        ..Shared::default()
+    });
+    let worker = {
+        let app = app.clone();
+        let shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("voice-session".into())
+            .spawn(move || run_worker(app, id, received, post_process, cancel_generation, shared))
+    };
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(e) => {
+            error!("Failed to start the session worker: {e:?}");
+            rm.cancel_recording();
+            tm.set_session_hold(false);
+            overlay::set_session_overlay(false);
+            utils::hide_recording_overlay(app);
+            set_tray_state(app, TrayIconState::Idle);
+            return;
+        }
+    };
+
+    *live() = Some(LiveSession {
+        id,
+        binding_id: binding_id.to_string(),
+        segments,
+        worker,
+        latest_onset,
+        shared,
+        cancel_generation,
+    });
+    shortcut::register_cancel_shortcut(app);
+    info!("Session {id} listening");
+}
+
+/// Delivers the session's utterances one at a time, in the order they were
+/// spoken. Each paste finishes before the next utterance starts.
+fn run_worker(
+    app: AppHandle,
+    id: u64,
+    received: mpsc::Receiver<Segment>,
+    post_process: bool,
+    cancel_generation: u64,
+    shared: Arc<Shared>,
+) {
+    let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
+    let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
+    let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
+    let mut state = WorkerState::default();
+    let mut delivered = 0u64;
+
+    for segment in received {
+        if rm.was_cancelled_since(cancel_generation) {
+            debug!("Session {id}: cancelled; dropping an utterance");
+            continue;
+        }
+        delivered += 1;
+        let settings = get_settings(&app);
+        set_tray_state(&app, TrayIconState::Transcribing);
+        utils::show_transcribing_overlay(&app);
+
+        let (report, reported) = mpsc::channel();
+        let delivery = SessionDelivery {
+            onset_window: segment.onset,
+            focus_guard: settings.session_focus_guard && cfg!(target_os = "windows"),
+            last: state.last.clone(),
+            file_tag: format!("s{id}-{delivered}"),
+            report,
+        };
+        let ctx = DeliveryContext {
+            app: app.clone(),
+            rm: Arc::clone(&rm),
+            tm: Arc::clone(&tm),
+            hm: Arc::clone(&hm),
+            post_process,
+            use_streaming_overlay: false,
+            cancel_generation,
+            input_silent: false,
+            stop_time: Instant::now(),
+            session: Some(delivery),
+        };
+        tauri::async_runtime::block_on(deliver_capture(pad_short_recording(segment.samples), ctx));
+        // Blocks until the paste thread reports (or the delivery ended
+        // without one), so pastes never overlap or reorder.
+        let after = state.on_report(reported.recv().ok());
+        shared
+            .notice_showing
+            .store(after.notice_showing, Ordering::SeqCst);
+
+        if rm.was_cancelled_since(cancel_generation) {
+            continue;
+        }
+        if shared.listening.load(Ordering::SeqCst) {
+            set_tray_state(&app, TrayIconState::Recording);
+            if !after.notice_showing {
+                utils::show_recording_overlay(&app);
+            }
+        }
+    }
+    debug!("Session {id}: worker finished after {delivered} utterances");
+}
+
+/// Ends the live session, if there is one, as the `Stop` effect: the
+/// microphone goes off now with the end beep, and the words already said
+/// are still pasted, in order, before the pipeline is finished (owner
+/// decision 8). Returns false when no session is live.
+pub fn stop_if_live(app: &AppHandle) -> bool {
+    let Some(session) = live().take() else {
+        return false;
+    };
+    let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
+    let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
+
+    rm.invalidate_recording_readiness();
+    shortcut::unregister_cancel_shortcut(app);
+    session.shared.listening.store(false, Ordering::SeqCst);
+    set_tray_state(app, TrayIconState::Transcribing);
+    utils::show_transcribing_overlay(app);
+    rm.remove_mute();
+    play_session_sound(app, SoundType::Stop, false);
+    info!("Session {} stopping", session.id);
+
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Dropped last: unloads the model if set to, and tells the
+        // coordinator the pipeline is idle again.
+        let _guard = FinishGuard(app.clone(), Arc::clone(&tm));
+        let LiveSession {
+            id,
+            binding_id,
+            segments,
+            worker,
+            latest_onset,
+            shared,
+            cancel_generation,
+        } = session;
+
+        // The words after the last pause, queued behind the utterances
+        // already cut. Stopping also drops the sink's sender.
+        if let Some(samples) = rm.stop_recording(&binding_id, cancel_generation) {
+            if !samples.is_empty() {
+                let onset = *latest_onset.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = segments.send(Segment {
+                    seq: u64::MAX,
+                    samples,
+                    onset,
+                });
+            }
+        }
+        drop(segments);
+        if tauri::async_runtime::spawn_blocking(move || worker.join())
+            .await
+            .is_err()
+        {
+            warn!("Session {id}: worker did not finish cleanly");
+        }
+
+        tm.set_session_hold(false);
+        overlay::set_session_overlay(false);
+        if !shared.notice_showing.load(Ordering::SeqCst)
+            || rm.was_cancelled_since(cancel_generation)
+        {
+            utils::hide_recording_overlay(&app);
+        }
+        set_tray_state(&app, TrayIconState::Idle);
+        info!("Session {id} ended");
+    });
+    true
+}
+
+/// Drops the live session, if there is one, on cancel: end beep, nothing
+/// more pasted. The caller cancels the recording, which bumps the cancel
+/// generation every delivery checks and closes the sink's sender.
+pub fn cancel(app: &AppHandle) {
+    let Some(session) = live().take() else {
+        return;
+    };
+    session.shared.listening.store(false, Ordering::SeqCst);
+    app.state::<Arc<TranscriptionManager>>()
+        .set_session_hold(false);
+    overlay::set_session_overlay(false);
+    play_session_sound(app, SoundType::Stop, false);
+    info!("Session {} cancelled", session.id);
+    // Dropping it releases the stop-path sender and detaches the worker,
+    // which skips whatever is still queued and exits.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::get_default_settings;
+
+    const A: Option<u64> = Some(1);
+    const B: Option<u64> = Some(2);
+
+    #[test]
+    fn sessions_start_only_with_toggle_activation() {
+        use ShortcutActivation::*;
+        assert!(session_applies(true, Toggle));
+        assert!(!session_applies(true, PushToTalk));
+        assert!(!session_applies(true, HoldOrToggle));
+        assert!(!session_applies(false, Toggle));
+        assert!(!applies(&get_default_settings()), "off by default");
+    }
+
+    #[test]
+    fn segmenter_follows_the_session_settings() {
+        let settings = AppSettings {
+            session_silence_ms: 900,
+            session_min_speech_ms: 200,
+            session_max_utterance_s: 30,
+            ..get_default_settings()
+        };
+        assert_eq!(
+            segmenter_config(&settings),
+            SegmenterConfig {
+                silence_ms: 900,
+                min_speech_ms: 200,
+                max_utterance_ms: 30_000,
+            }
+        );
+        assert_eq!(
+            segmenter_config(&get_default_settings()),
+            SegmenterConfig::default()
+        );
+    }
+
+    #[test]
+    fn focus_guard_pastes_only_into_the_window_speech_began_in() {
+        assert!(focus_allows_paste(true, A, A));
+        assert!(!focus_allows_paste(true, A, B), "focus moved");
+        assert!(!focus_allows_paste(true, None, A), "unknown at onset");
+        assert!(!focus_allows_paste(true, A, None), "unknown now");
+        assert!(!focus_allows_paste(true, None, None));
+        assert!(focus_allows_paste(false, A, B), "guard off");
+        assert!(focus_allows_paste(false, None, None));
+    }
+
+    fn delivery(focus_guard: bool, onset: Option<u64>, last: Option<LastPaste>) -> SessionDelivery {
+        SessionDelivery {
+            onset_window: onset,
+            focus_guard,
+            last,
+            file_tag: "s1-1".into(),
+            report: mpsc::channel().0,
+        }
+    }
+
+    fn last(window: Option<u64>, tail: &str) -> Option<LastPaste> {
+        Some(LastPaste {
+            window,
+            tail: tail.into(),
+        })
+    }
+
+    #[test]
+    fn a_blocked_utterance_is_neither_pasted_nor_submitted() {
+        assert_eq!(delivery(true, A, None).plan("Hi.", B), PastePlan::Blocked);
+        assert_eq!(delivery(true, A, None).plan("", B), PastePlan::Blocked);
+        assert_eq!(
+            delivery(false, A, last(B, "Hi.")).plan("There.", B),
+            PastePlan::Paste { prefix: " " }
+        );
+    }
+
+    #[test]
+    fn spacing_follows_what_this_window_already_got() {
+        let plan = |last, now, text| delivery(true, now, last).plan(text, now);
+        assert_eq!(plan(None, A, "Hello."), PastePlan::Paste { prefix: "" });
+        assert_eq!(
+            plan(last(A, "Hello."), A, "How are you?"),
+            PastePlan::Paste { prefix: " " }
+        );
+        assert_eq!(
+            plan(last(A, "List:"), A, "- milk"),
+            PastePlan::Paste { prefix: "\n" }
+        );
+        assert_eq!(
+            plan(last(A, ""), A, "Next message."),
+            PastePlan::Paste { prefix: "" },
+            "after a submit"
+        );
+        assert_eq!(
+            plan(last(B, "Hello."), A, "Other window."),
+            PastePlan::Paste { prefix: "" },
+            "another window starts fresh"
+        );
+    }
+
+    #[test]
+    fn pasted_text_records_the_trailing_space_and_submit() {
+        let mut settings = get_default_settings();
+        assert_eq!(
+            pasted_text("Hi.".into(), A, false, &settings),
+            PastedText {
+                window: A,
+                text: "Hi.".into(),
+                submitted: false,
+            }
+        );
+        assert!(pasted_text("Hi.".into(), A, true, &settings).submitted);
+        settings.append_trailing_space = true;
+        settings.auto_submit = true;
+        assert_eq!(
+            pasted_text("Hi.".into(), A, false, &settings),
+            PastedText {
+                window: A,
+                text: "Hi. ".into(),
+                submitted: true,
+            }
+        );
+    }
+
+    fn pasted(window: Option<u64>, text: &str, submitted: bool) -> PastedText {
+        PastedText {
+            window,
+            text: text.into(),
+            submitted,
+        }
+    }
+
+    #[test]
+    fn after_paste_tracks_one_window_until_its_submit() {
+        let first = after_paste(None, &pasted(A, "Hello.", false));
+        assert_eq!(first, last(A, "Hello.").unwrap());
+        let second = after_paste(Some(first), &pasted(A, " World.", false));
+        assert_eq!(second, last(A, "Hello. World.").unwrap());
+        let sent = after_paste(Some(second.clone()), &pasted(A, " Send it", true));
+        assert_eq!(sent, last(A, "").unwrap());
+        let other = after_paste(Some(second), &pasted(B, "Elsewhere.", false));
+        assert_eq!(other, last(B, "Elsewhere.").unwrap());
+    }
+
+    #[test]
+    fn after_paste_keeps_only_the_tail() {
+        let long = "x".repeat(200) + "end.";
+        let kept = after_paste(None, &pasted(A, &long, false));
+        assert_eq!(kept.tail.chars().count(), TAIL_CHARS);
+        assert!(kept.tail.ends_with("end."));
+    }
+
+    #[test]
+    fn worker_spacing_carries_from_one_utterance_to_the_next() {
+        let mut state = WorkerState::default();
+        let after = state.on_report(Some(SessionReport {
+            pasted: Some(pasted(A, "One.", false)),
+            notice: false,
+        }));
+        assert_eq!(
+            after,
+            AfterDelivery {
+                notice_showing: false
+            }
+        );
+        assert_eq!(state.last, last(A, "One."));
+
+        // Blocked by the focus guard: nothing reached a window, a notice shows.
+        let after = state.on_report(Some(SessionReport {
+            pasted: None,
+            notice: true,
+        }));
+        assert!(after.notice_showing);
+        assert_eq!(state.last, last(A, "One."), "unchanged");
+
+        // A cancelled delivery reports nothing.
+        assert!(!state.on_report(None).notice_showing);
+        assert_eq!(state.last, last(A, "One."));
+    }
+}

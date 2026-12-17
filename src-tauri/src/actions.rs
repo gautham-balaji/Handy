@@ -9,6 +9,7 @@ use crate::managers::transcription::policy::{live_decode, LiveDecode, ModelTrait
 use crate::managers::transcription::StreamWorkKind;
 use crate::managers::transcription::{Transcription, TranscriptionManager};
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
+use crate::session::{self, PastePlan, SessionDelivery, SessionReport, FOCUS_CHANGED};
 use crate::settings::{get_settings, AppSettings, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID};
 use crate::shortcut;
 use crate::tray::{set_tray_state, TrayIconState};
@@ -132,9 +133,14 @@ const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// doesn't reset the tray or hide the overlay of a newer one.
 static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 
+/// Starts a new recording session for UI ownership (see `RECORDING_SESSION`).
+pub(crate) fn begin_recording_session() {
+    RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
+}
+
 /// Drop guard that finishes the transcription pipeline, including immediate
 /// model unloading on early exits.
-struct FinishGuard(AppHandle, Arc<TranscriptionManager>);
+pub(crate) struct FinishGuard(pub(crate) AppHandle, pub(crate) Arc<TranscriptionManager>);
 impl Drop for FinishGuard {
     fn drop(&mut self) {
         self.1.maybe_unload_immediately("transcription session");
@@ -149,27 +155,30 @@ impl Drop for FinishGuard {
 }
 
 /// What [`deliver_capture`] needs to finish one capture.
-struct DeliveryContext {
-    app: AppHandle,
-    rm: Arc<AudioRecordingManager>,
-    tm: Arc<TranscriptionManager>,
-    hm: Arc<HistoryManager>,
-    post_process: bool,
+pub(crate) struct DeliveryContext {
+    pub(crate) app: AppHandle,
+    pub(crate) rm: Arc<AudioRecordingManager>,
+    pub(crate) tm: Arc<TranscriptionManager>,
+    pub(crate) hm: Arc<HistoryManager>,
+    pub(crate) post_process: bool,
     /// Whether this capture's overlay is the streaming panel.
-    use_streaming_overlay: bool,
+    pub(crate) use_streaming_overlay: bool,
     /// Cancel generation when the capture started finishing; a cancel after
     /// it abandons the delivery.
-    cancel_generation: u64,
+    pub(crate) cancel_generation: u64,
     /// The microphone sent only digital silence.
-    input_silent: bool,
-    stop_time: Instant,
+    pub(crate) input_silent: bool,
+    pub(crate) stop_time: Instant,
+    /// handy-voice: set for one utterance of a hands-free session; `None`
+    /// for a normal recording, which is delivered exactly as before.
+    pub(crate) session: Option<SessionDelivery>,
 }
 
 /// Delivers one finished capture: saves the WAV, transcribes, post-processes,
 /// saves history, runs the hook and voice rules, then pastes on its own
 /// thread. Checks for a cancel between steps. Extracted unchanged from
 /// `TranscribeAction::stop` so handy-voice session segments can share it.
-async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
+pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
     let DeliveryContext {
         app: ah,
         rm,
@@ -180,6 +189,7 @@ async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
         cancel_generation,
         input_silent,
         stop_time,
+        session: voice_session,
     } = ctx;
 
     if rm.was_cancelled_since(cancel_generation) {
@@ -199,7 +209,15 @@ async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
     } else {
         // Save WAV concurrently with transcription
         let sample_count = samples.len();
-        let file_name = format!("handy-{}.wav", chrono::Utc::now().timestamp());
+        let file_name = match &voice_session {
+            // Session utterances can end within one second of each other.
+            Some(s) => format!(
+                "handy-{}-{}.wav",
+                chrono::Utc::now().timestamp(),
+                s.file_tag
+            ),
+            None => format!("handy-{}.wav", chrono::Utc::now().timestamp()),
+        };
         let wav_path = hm.recordings_dir().join(&file_name);
         let wav_path_for_verify = wav_path.clone();
         let samples_for_wav = samples.clone();
@@ -314,7 +332,11 @@ async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
 
                 // A lone "send" leaves no text but still submits.
                 if final_text.is_empty() && !force_submit {
-                    finish_without_text(&ah, input_silent, sample_count, stop_time);
+                    match &voice_session {
+                        // The session keeps listening: no end-of-dictation UI.
+                        Some(s) => s.send(SessionReport::default()),
+                        None => finish_without_text(&ah, input_silent, sample_count, stop_time),
+                    }
                 } else {
                     let ah_clone = ah.clone();
                     let paste_time = Instant::now();
@@ -338,7 +360,26 @@ async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                             // A new session may have taken over the
                             // UI while this paste ran.
                             let owns_ui = || RECORDING_SESSION.load(Ordering::SeqCst) == session;
-                            let pasted = if final_text.is_empty() {
+                            // handy-voice session: the focus guard and the
+                            // space before this utterance are decided now,
+                            // just before pasting.
+                            let window_now = voice_session
+                                .as_ref()
+                                .and_then(|_| utils::foreground_window_id());
+                            let plan = voice_session
+                                .as_ref()
+                                .map(|s| s.plan(&final_text, window_now));
+                            let focus_blocked = matches!(plan, Some(PastePlan::Blocked));
+                            let final_text = match plan {
+                                Some(PastePlan::Paste { prefix }) if !final_text.is_empty() => {
+                                    format!("{prefix}{final_text}")
+                                }
+                                _ => final_text,
+                            };
+                            let session_text = voice_session.as_ref().map(|_| final_text.clone());
+                            let pasted = if focus_blocked {
+                                Err(FOCUS_CHANGED.to_string())
+                            } else if final_text.is_empty() {
                                 utils::submit_without_paste(ah_clone.clone())
                             } else if force_submit {
                                 utils::paste_with_options(
@@ -385,15 +426,23 @@ async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                                     )
                                 }
                             };
+                            let notice = if focus_blocked {
+                                notice.map(|n| n.with_detail(FOCUS_CHANGED.to_string()))
+                            } else {
+                                notice
+                            };
+                            let raised = notice.is_some();
                             match (owns_ui(), notice) {
                                 (true, Some(notice)) => notices::raise(&ah_clone, notice),
+                                // A session keeps its overlay up between utterances.
+                                (true, None) if voice_session.is_some() => {}
                                 (true, None) => utils::hide_recording_overlay(&ah_clone),
                                 (false, Some(notice)) => {
                                     notices::raise_without_overlay(&ah_clone, notice)
                                 }
                                 (false, None) => {}
                             }
-                            if owns_ui() {
+                            if owns_ui() && voice_session.is_none() {
                                 set_tray_state(&ah_clone, TrayIconState::Idle);
                             }
                             emit_transcription_complete(
@@ -402,6 +451,20 @@ async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                                 sample_count,
                                 stop_time,
                             );
+                            if let (Some(s), Some(text)) = (&voice_session, session_text) {
+                                let typed = outcome == TranscriptionOutcome::Typed;
+                                s.send(SessionReport {
+                                    pasted: typed.then(|| {
+                                        session::pasted_text(
+                                            text,
+                                            window_now,
+                                            force_submit,
+                                            &get_settings(&ah_clone),
+                                        )
+                                    }),
+                                    notice: raised,
+                                });
+                            }
                         })
                         .map(|_| ())
                         .unwrap_or_else(|e| {
@@ -438,6 +501,12 @@ async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                     {
                         error!("Failed to save failed history entry: {}", save_err);
                     }
+                }
+                if let Some(s) = &voice_session {
+                    s.send(SessionReport {
+                        notice: true,
+                        ..SessionReport::default()
+                    });
                 }
                 set_tray_state(&ah, TrayIconState::Idle);
                 emit_transcription_complete(
@@ -881,6 +950,17 @@ impl ShortcutAction for TranscribeAction {
             }
         }
 
+        // handy-voice: with session mode on and Toggle activation, this press
+        // starts a hands-free session instead of a single recording.
+        if session::applies(&get_settings(app)) {
+            session::start(app, binding_id, self.post_process);
+            debug!(
+                "TranscribeAction::start (session) completed in {:?}",
+                start_time.elapsed()
+            );
+            return;
+        }
+
         let binding_id = binding_id.to_string();
         RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
         let tray_started = Instant::now();
@@ -1024,6 +1104,12 @@ impl ShortcutAction for TranscribeAction {
     }
 
     fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+        // handy-voice: a live hands-free session ends here; otherwise this is
+        // the normal single-recording stop below.
+        if session::stop_if_live(app) {
+            return;
+        }
+
         // Prevent a slow microphone from emitting a ready event or start chime
         // after the user has already requested stop.
         app.state::<Arc<AudioRecordingManager>>()
@@ -1095,6 +1181,7 @@ impl ShortcutAction for TranscribeAction {
                         cancel_generation,
                         input_silent,
                         stop_time,
+                        session: None,
                     },
                 )
                 .await;

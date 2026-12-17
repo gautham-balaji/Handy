@@ -1526,6 +1526,104 @@ mod tests {
         ));
     }
 
+    // ---------------------------------------------------------------------
+    // handy-voice session mode rides on the Toggle transitions: a session is
+    // one long `Recording`, the next press is the `Stop` that drains it, and
+    // the pipeline stays `Processing` until the session worker has pasted
+    // everything already said (its `FinishGuard` sends ProcessingFinished).
+    // ---------------------------------------------------------------------
+
+    /// Starts a toggle session at `t0`; returns the state after the Start.
+    fn session_started(t0: Instant) -> CoordinatorState {
+        let mut state = CoordinatorState::new();
+        assert!(matches!(
+            state.on_input(input(ShortcutActivation::Toggle, true), t0),
+            Some(Effect::Start { .. })
+        ));
+        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
+        state
+    }
+
+    #[test]
+    fn toggle_mode_session_keeps_recording_until_the_next_press() {
+        let mode = ShortcutActivation::Toggle;
+        let t0 = Instant::now();
+        let mut state = session_started(t0);
+        // Minutes of utterances: releases never end it, nothing drains.
+        assert!(state.on_input(input(mode, false), t0 + ms(200)).is_none());
+        assert!(state
+            .on_input(input(mode, false), t0 + ms(600_000))
+            .is_none());
+        assert!(state.is_recording_locked());
+        assert!(matches!(
+            state.on_input(input(mode, true), t0 + ms(600_500)),
+            Some(Effect::Stop { .. })
+        ));
+        assert_eq!(state.stage, Stage::Processing);
+    }
+
+    #[test]
+    fn toggle_mode_session_press_while_draining_starts_the_next_session_after() {
+        let mode = ShortcutActivation::Toggle;
+        let t0 = Instant::now();
+        let mut state = session_started(t0);
+        assert!(matches!(
+            state.on_input(input(mode, true), t0 + ms(5_000)),
+            Some(Effect::Stop { .. })
+        ));
+        // The worker is still pasting: no second Stop, no overlapping Start.
+        assert!(state.on_input(input(mode, true), t0 + ms(5_200)).is_none());
+        assert_eq!(state.stage, Stage::Processing);
+        assert!(matches!(
+            state.on_processing_finished(),
+            Some(Effect::Start { .. })
+        ));
+        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
+    }
+
+    #[test]
+    fn toggle_mode_session_two_presses_while_draining_start_nothing() {
+        let mode = ShortcutActivation::Toggle;
+        let t0 = Instant::now();
+        let mut state = session_started(t0);
+        state.on_input(input(mode, true), t0 + ms(5_000));
+        assert!(state.on_input(input(mode, true), t0 + ms(5_200)).is_none());
+        assert!(state.on_input(input(mode, true), t0 + ms(5_400)).is_none());
+        assert!(state.on_processing_finished().is_none());
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn toggle_mode_session_cancel_while_listening_needs_no_drain() {
+        let mode = ShortcutActivation::Toggle;
+        let t0 = Instant::now();
+        let mut state = session_started(t0);
+        state.on_cancel(true);
+        assert_eq!(state.stage, Stage::Idle);
+        assert!(!state.is_locked());
+        // The next press starts a fresh session instead of stopping a dead one.
+        assert!(matches!(
+            state.on_input(input(mode, true), t0 + ms(1_000)),
+            Some(Effect::Start { .. })
+        ));
+    }
+
+    #[test]
+    fn toggle_mode_session_cancel_while_draining_waits_for_the_worker() {
+        let mode = ShortcutActivation::Toggle;
+        let t0 = Instant::now();
+        let mut state = session_started(t0);
+        state.on_input(input(mode, true), t0 + ms(5_000));
+        assert!(state.on_input(input(mode, true), t0 + ms(5_200)).is_none());
+        state.on_cancel(false);
+        assert_eq!(state.stage, Stage::Processing, "the worker still drains");
+        assert!(
+            state.on_processing_finished().is_none(),
+            "cancel drops the remembered press"
+        );
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
     /// Push-to-talk: even a very short press stops on release — there is no
     /// tap-to-lock in this mode (hold threshold of zero).
     #[test]

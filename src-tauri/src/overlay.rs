@@ -844,7 +844,6 @@ fn session_overlay_active() -> bool {
 
 /// handy-voice: a live session shows the overlay whatever `overlay_style`
 /// says; clear it when the session ends.
-#[allow(dead_code)] // called by the session worker in the next commit
 pub fn set_session_overlay(live: bool) {
     SESSION_OVERLAY.store(live, Ordering::SeqCst);
 }

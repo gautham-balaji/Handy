@@ -275,6 +275,8 @@ pub struct TranscriptionManager {
     /// True while a background job is queued or running. It holds the model,
     /// so one transcript is never written by two models.
     job_active: Arc<AtomicBool>,
+    /// handy-voice: a hands-free session is live; keep the model loaded.
+    session_hold: Arc<AtomicBool>,
     /// Handy's spoken-language detector, loaded in this process on first
     /// use and unloaded with the model.
     language_detector: Arc<LanguageDetector>,
@@ -298,6 +300,7 @@ impl TranscriptionManager {
             next_stream_worker_id: Arc::new(AtomicU64::new(1)),
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             job_active: Arc::new(AtomicBool::new(false)),
+            session_hold: Arc::new(AtomicBool::new(false)),
             language_detector: Arc::new(LanguageDetector::default()),
         };
 
@@ -503,8 +506,9 @@ impl TranscriptionManager {
     /// thread, including the event loop.
     pub fn maybe_unload_immediately(&self, context: &str) {
         // A file job keeps the model for its remaining chunks; it unloads
-        // the model itself when it ends.
-        if self.job_active() {
+        // the model itself when it ends. A handy-voice session keeps it until
+        // the session ends, instead of reloading it for every utterance.
+        if self.job_active() || self.session_hold.load(Ordering::Acquire) {
             return;
         }
         let settings = get_settings(&self.app_handle);
@@ -786,6 +790,12 @@ impl TranscriptionManager {
 
     pub fn set_job_active(&self, active: bool) {
         self.job_active.store(active, Ordering::Release);
+    }
+
+    /// handy-voice: while set, [`Self::maybe_unload_immediately`] keeps the
+    /// model loaded. Set for the length of a hands-free session.
+    pub fn set_session_hold(&self, hold: bool) {
+        self.session_hold.store(hold, Ordering::Release);
     }
 
     /// Refuses a model switch, unload or delete while a file job holds the

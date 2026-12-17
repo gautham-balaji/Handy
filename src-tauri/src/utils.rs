@@ -143,6 +143,28 @@ pub fn foreground_window_is_elevated() -> bool {
     }
 }
 
+/// handy-voice: an id for the focused top-level window, for the session focus
+/// guard. `None` when no window has focus, and always on other platforms.
+pub fn foreground_window_id() -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        // SAFETY: GetForegroundWindow takes no arguments and only reads.
+        let window = unsafe { GetForegroundWindow() };
+        if window.is_invalid() {
+            None
+        } else {
+            Some(window.0 as usize as u64)
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn foreground_integrity() -> ForegroundIntegrity {
     use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED};
@@ -223,6 +245,10 @@ pub fn cancel_current_operation(app: &AppHandle) {
 
     // Unregister the cancel shortcut asynchronously
     shortcut::unregister_cancel_shortcut(app);
+
+    // handy-voice: end a live hands-free session (no-op without one). First,
+    // so the model hold is released before the unload check below.
+    crate::session::cancel(app);
 
     // Cancel any ongoing recording
     let audio_manager = app.state::<Arc<AudioRecordingManager>>();

@@ -1,5 +1,6 @@
 use crate::audio_toolkit::{
-    audio::{AudioFrameCallback, LevelCallback},
+    audio::{AudioFrameCallback, LevelCallback, OnsetProbe, Segment},
+    segmenter::SegmenterConfig,
     vad::{
         frames_for_duration_ms, EarshotVad, SmoothedVad, VAD_OFFLINE_HANGOVER_MS, VAD_ONSET_MS,
         VAD_PREFILL_MS, VAD_STREAMING_HANGOVER_MS,
@@ -335,6 +336,27 @@ fn restore_mute(prev_muted: Option<bool>) {
 }
 
 const WHISPER_SAMPLE_RATE: usize = 16000;
+
+/// Pads a recording shorter than one second (but not empty) to 1.25 s of
+/// audio, as every stopped recording is.
+pub fn pad_short_recording(samples: Vec<f32>) -> Vec<f32> {
+    let s_len = samples.len();
+    if s_len < WHISPER_SAMPLE_RATE && s_len > 0 {
+        let mut padded = samples;
+        padded.resize(WHISPER_SAMPLE_RATE * 5 / 4, 0.0);
+        padded
+    } else {
+        samples
+    }
+}
+
+/// handy-voice: what a session recording adds to a normal one. Its sink cuts
+/// the audio into utterances and sends each on `segments`.
+pub struct SessionCapture {
+    pub config: SegmenterConfig,
+    pub segments: mpsc::Sender<Segment>,
+    pub probe: Option<OnsetProbe>,
+}
 
 /* ──────────────────────────────────────────────────────────────── */
 
@@ -1141,6 +1163,26 @@ impl AudioRecordingManager {
         binding_id: &str,
         vad_policy: VadPolicy,
     ) -> Result<RecordingReadiness, anyhow::Error> {
+        self.start_recording(binding_id, vad_policy, None)
+    }
+
+    /// handy-voice: like [`Self::try_start_recording`], but the recording runs
+    /// for a whole session and sends each utterance as it ends.
+    pub fn try_start_session_recording(
+        &self,
+        binding_id: &str,
+        vad_policy: VadPolicy,
+        session: SessionCapture,
+    ) -> Result<RecordingReadiness, anyhow::Error> {
+        self.start_recording(binding_id, vad_policy, Some(session))
+    }
+
+    fn start_recording(
+        &self,
+        binding_id: &str,
+        vad_policy: VadPolicy,
+        session: Option<SessionCapture>,
+    ) -> Result<RecordingReadiness, anyhow::Error> {
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, RecordingState::Idle) {
             return Err(anyhow::anyhow!("Already recording"));
@@ -1171,6 +1213,14 @@ impl AudioRecordingManager {
                 Arc::clone(&self.on_audio),
                 ready_tx,
             );
+            let sink = match &session {
+                Some(session) => sink.with_segments(
+                    session.config,
+                    session.segments.clone(),
+                    session.probe.clone(),
+                ),
+                None => sink,
+            };
 
             let recorder = self.recorder.lock().unwrap();
             let Some(microphone) = recorder.as_ref() else {
@@ -1403,15 +1453,7 @@ impl AudioRecordingManager {
                 }
 
                 // Pad if very short
-                let s_len = samples.len();
-                // debug!("Got {} samples", s_len);
-                if s_len < WHISPER_SAMPLE_RATE && s_len > 0 {
-                    let mut padded = samples;
-                    padded.resize(WHISPER_SAMPLE_RATE * 5 / 4, 0.0);
-                    Some(padded)
-                } else {
-                    Some(samples)
-                }
+                Some(pad_short_recording(samples))
             }
             _ => None,
         }
