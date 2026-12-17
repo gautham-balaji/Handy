@@ -107,12 +107,12 @@ fn apply_voice_rules(enabled: bool, text: String) -> (String, bool) {
         return (text, false);
     }
     let out = voice_rules::process(&text, &voice_rules::Config::default());
-    let changed = out.text != text;
-    if changed || out.submit {
+    // `changed` is false when no rule fired; `text` is then the input as given.
+    if out.changed {
         // Lengths only: no transcript content in the log.
         debug!(
-            "Voice rules applied: text changed={}, submit={} ({} -> {} chars)",
-            changed,
+            "Voice rules applied: changed={}, submit={} ({} -> {} chars)",
+            out.changed,
             out.submit,
             text.chars().count(),
             out.text.chars().count()
@@ -1198,6 +1198,13 @@ mod tests {
     fn voice_rules_lone_send_submits_without_text() {
         assert_eq!(rules(true, "Send."), (String::new(), true));
         assert_eq!(rules(true, ""), (String::new(), false));
+    }
+
+    #[test]
+    fn voice_rules_leave_text_untouched_when_no_rule_fires() {
+        for text in [" Hello there. ", "Hello there.\n", "I will send it."] {
+            assert_eq!(rules(true, text), (text.to_string(), false), "{text:?}");
+        }
     }
 
     /// Settings that run unstructured post-processing against `base_url`.
