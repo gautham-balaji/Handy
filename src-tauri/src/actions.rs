@@ -327,14 +327,27 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
 
                 // handy-voice rules, like the hook, change only
                 // what gets pasted; history keeps the raw text.
-                let (final_text, force_submit) =
-                    apply_voice_rules(get_settings(&ah).voice_rules_enabled, final_text);
+                let (final_text, force_submit, control) = match &voice_session {
+                    // A session also listens for "stop listening", with or
+                    // without voice rules.
+                    Some(_) => {
+                        session::apply_rules(get_settings(&ah).voice_rules_enabled, final_text)
+                    }
+                    None => {
+                        let (text, submit) =
+                            apply_voice_rules(get_settings(&ah).voice_rules_enabled, final_text);
+                        (text, submit, None)
+                    }
+                };
 
                 // A lone "send" leaves no text but still submits.
                 if final_text.is_empty() && !force_submit {
                     match &voice_session {
                         // The session keeps listening: no end-of-dictation UI.
-                        Some(s) => s.send(SessionReport::default()),
+                        Some(s) => s.send(SessionReport {
+                            control,
+                            ..SessionReport::default()
+                        }),
                         None => finish_without_text(&ah, input_silent, sample_count, stop_time),
                     }
                 } else {
@@ -463,6 +476,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                                         )
                                     }),
                                     notice: raised,
+                                    control,
                                 });
                             }
                         })

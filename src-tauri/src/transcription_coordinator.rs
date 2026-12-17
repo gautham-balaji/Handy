@@ -13,6 +13,8 @@ use tauri_specta::Event;
 
 const DEBOUNCE: Duration = Duration::from_millis(30);
 const RELEASE_GRACE: Duration = Duration::from_millis(50);
+/// The "hotkey" a session's own end request reports to the stop action.
+const END_SESSION_SOURCE: &str = "end-session";
 
 /// Recording phase events for windows that follow along (onboarding's Try it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -207,8 +209,16 @@ enum Effect {
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
-    Cancel { recording_was_active: bool },
+    Cancel {
+        recording_was_active: bool,
+    },
     ProcessingFinished,
+    /// handy-voice: end hands-free session `session` from inside it (the
+    /// "stop listening" voice command, or its safety timeout). An internal
+    /// signal, never a simulated key press.
+    EndSession {
+        session: u64,
+    },
 }
 
 /// Decide whether a key-up should be deferred (so auto-repeat can cancel it)
@@ -514,6 +524,21 @@ impl CoordinatorState {
         }
     }
 
+    /// handy-voice: a live session asked to end. A session is a locked
+    /// recording, so this ends it exactly as its next press would; anything
+    /// else (idle, already stopping, a key still held) is left alone.
+    fn on_end_session(&mut self) -> Option<Effect> {
+        let Stage::Recording(binding_id) = &self.stage else {
+            return None;
+        };
+        if !self.is_recording_locked() {
+            return None;
+        }
+        let binding_id = binding_id.clone();
+        self.pending_release = None;
+        Some(self.begin_processing(binding_id, END_SESSION_SOURCE.to_string()))
+    }
+
     fn on_processing_finished(&mut self) -> Option<Effect> {
         self.stage = Stage::Idle;
         self.hold = None;
@@ -639,6 +664,15 @@ impl TranscriptionCoordinator {
                                 run_effect(&app, &mut state, effect);
                             }
                         }
+                        Command::EndSession { session } => {
+                            // Sessions start and stop only on this thread, so
+                            // this check can't race a newer session.
+                            if !crate::session::is_live(session) {
+                                debug!("Ignoring end of session {session}: not live");
+                            } else if let Some(effect) = state.on_end_session() {
+                                run_effect(&app, &mut state, effect);
+                            }
+                        }
                     }
                     if !was_locked && state.is_recording_locked() {
                         emit_recording_phase(&app, RecordingPhase::Locked);
@@ -721,6 +755,13 @@ impl TranscriptionCoordinator {
             })
             .is_err()
         {
+            warn!("Transcription coordinator channel closed");
+        }
+    }
+
+    /// handy-voice: ask to end hands-free session `session`.
+    pub fn notify_end_session(&self, session: u64) {
+        if self.tx.send(Command::EndSession { session }).is_err() {
             warn!("Transcription coordinator channel closed");
         }
     }
@@ -1622,6 +1663,63 @@ mod tests {
             "cancel drops the remembered press"
         );
         assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn end_session_stops_a_live_session_like_its_next_press() {
+        let t0 = Instant::now();
+        let mut state = session_started(t0);
+        assert!(matches!(
+            state.on_end_session(),
+            Some(Effect::Stop { ref binding_id, .. }) if binding_id == BINDING
+        ));
+        assert_eq!(state.stage, Stage::Processing);
+        assert!(state.on_end_session().is_none(), "already stopping");
+    }
+
+    #[test]
+    fn end_session_is_ignored_when_idle_or_draining() {
+        let mut idle = CoordinatorState::new();
+        assert!(idle.on_end_session().is_none());
+        assert_eq!(idle.stage, Stage::Idle);
+
+        let mode = ShortcutActivation::Toggle;
+        let t0 = Instant::now();
+        let mut draining = session_started(t0);
+        draining.on_input(input(mode, true), t0 + ms(5_000));
+        // A press remembered during the drain survives a late end request.
+        assert!(draining
+            .on_input(input(mode, true), t0 + ms(5_200))
+            .is_none());
+        assert!(draining.on_end_session().is_none());
+        assert_eq!(draining.stage, Stage::Processing);
+        assert!(matches!(
+            draining.on_processing_finished(),
+            Some(Effect::Start { .. })
+        ));
+    }
+
+    #[test]
+    fn end_session_never_stops_a_held_recording() {
+        let mode = ShortcutActivation::PushToTalk;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+        state.on_input(input(mode, true), t0);
+        assert!(state.on_end_session().is_none());
+        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
+    }
+
+    #[test]
+    fn a_press_after_a_spoken_stop_starts_the_next_session_after_the_drain() {
+        let mode = ShortcutActivation::Toggle;
+        let t0 = Instant::now();
+        let mut state = session_started(t0);
+        assert!(matches!(state.on_end_session(), Some(Effect::Stop { .. })));
+        assert!(state.on_input(input(mode, true), t0 + ms(3_000)).is_none());
+        assert!(matches!(
+            state.on_processing_finished(),
+            Some(Effect::Start { .. })
+        ));
     }
 
     /// Push-to-talk: even a very short press stops on release — there is no

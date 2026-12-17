@@ -27,12 +27,14 @@ use crate::settings::{get_settings, AppSettings, ShortcutActivation};
 use crate::shortcut;
 use crate::tray::{set_tray_state, TrayIconState};
 use crate::utils;
+use crate::TranscriptionCoordinator;
 use log::{debug, error, info, warn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 use tauri::{AppHandle, Manager};
+use voice_rules::Control;
 
 /// Detail of the notice raised when the focus guard holds an utterance back.
 pub(crate) const FOCUS_CHANGED: &str = "The focused window changed after you started speaking, \
@@ -162,6 +164,35 @@ pub(crate) struct SessionReport {
     pub(crate) pasted: Option<PastedText>,
     /// A notice now shows on the overlay.
     pub(crate) notice: bool,
+    /// The utterance ended with a session control ("stop listening").
+    pub(crate) control: Option<Control>,
+}
+
+/// The voice rules for one session utterance: formatting and "send" follow
+/// `voice_rules_enabled`, and "stop listening" is always recognized, then
+/// removed from the text (owner decision 2). Returns the text to paste,
+/// whether to submit, and the control.
+pub(crate) fn apply_rules(formatting: bool, text: String) -> (String, bool, Option<Control>) {
+    if text.is_empty() {
+        return (text, false, None);
+    }
+    let config = voice_rules::Config {
+        enable_formatting: formatting,
+        enable_control: true,
+        ..voice_rules::Config::default()
+    };
+    let out = voice_rules::process(&text, &config);
+    if out.changed {
+        // Lengths only: no transcript content in the log.
+        debug!(
+            "Session rules applied: submit={}, control={:?} ({} -> {} chars)",
+            out.submit,
+            out.control,
+            text.chars().count(),
+            out.text.chars().count()
+        );
+    }
+    (out.text, out.submit, out.control)
 }
 
 /// How one session utterance's delivery differs from a normal recording's.
@@ -194,6 +225,8 @@ impl SessionDelivery {
 #[derive(Debug, Default)]
 struct WorkerState {
     last: Option<LastPaste>,
+    /// "Stop listening" was heard: whatever was said after it is dropped.
+    stopped: bool,
 }
 
 /// What the worker does once an utterance is delivered.
@@ -202,21 +235,33 @@ struct AfterDelivery {
     /// Leave the overlay alone: a notice is showing and will return to the
     /// recording pill by itself.
     notice_showing: bool,
+    /// Ask the coordinator to end the session.
+    end_session: bool,
 }
 
 impl WorkerState {
+    /// Whether the next utterance is still delivered.
+    fn accepts(&self) -> bool {
+        !self.stopped
+    }
+
     /// `None`: the delivery ended without a report (cancelled).
     fn on_report(&mut self, report: Option<SessionReport>) -> AfterDelivery {
         let Some(report) = report else {
             return AfterDelivery {
                 notice_showing: false,
+                end_session: false,
             };
         };
         if let Some(pasted) = &report.pasted {
             self.last = Some(after_paste(self.last.take(), pasted));
         }
+        // The text before "stop listening" was pasted above; now end, once.
+        let end_session = report.control == Some(Control::StopListening) && !self.stopped;
+        self.stopped |= end_session;
         AfterDelivery {
             notice_showing: report.notice,
+            end_session,
         }
     }
 }
@@ -379,6 +424,10 @@ fn run_worker(
             debug!("Session {id}: cancelled; dropping an utterance");
             continue;
         }
+        if !state.accepts() {
+            debug!("Session {id}: dropping speech after \"stop listening\"");
+            continue;
+        }
         delivered += 1;
         let settings = get_settings(&app);
         set_tray_state(&app, TrayIconState::Transcribing);
@@ -415,6 +464,13 @@ fn run_worker(
         if rm.was_cancelled_since(cancel_generation) {
             continue;
         }
+        if after.end_session {
+            info!("Session {id}: \"stop listening\" heard");
+            if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+                coordinator.notify_end_session(id);
+            }
+            continue;
+        }
         if shared.listening.load(Ordering::SeqCst) {
             set_tray_state(&app, TrayIconState::Recording);
             if !after.notice_showing {
@@ -423,6 +479,12 @@ fn run_worker(
         }
     }
     debug!("Session {id}: worker finished after {delivered} utterances");
+}
+
+/// Whether session `id` is the live one. Asked on the coordinator thread,
+/// where sessions start and stop.
+pub fn is_live(id: u64) -> bool {
+    live().as_ref().is_some_and(|session| session.id == id)
 }
 
 /// Ends the live session, if there is one, as the `Stop` effect: the
@@ -669,20 +731,21 @@ mod tests {
         let mut state = WorkerState::default();
         let after = state.on_report(Some(SessionReport {
             pasted: Some(pasted(A, "One.", false)),
-            notice: false,
+            ..SessionReport::default()
         }));
         assert_eq!(
             after,
             AfterDelivery {
-                notice_showing: false
+                notice_showing: false,
+                end_session: false,
             }
         );
         assert_eq!(state.last, last(A, "One."));
 
         // Blocked by the focus guard: nothing reached a window, a notice shows.
         let after = state.on_report(Some(SessionReport {
-            pasted: None,
             notice: true,
+            ..SessionReport::default()
         }));
         assert!(after.notice_showing);
         assert_eq!(state.last, last(A, "One."), "unchanged");
@@ -690,5 +753,82 @@ mod tests {
         // A cancelled delivery reports nothing.
         assert!(!state.on_report(None).notice_showing);
         assert_eq!(state.last, last(A, "One."));
+    }
+
+    const STOP: Option<Control> = Some(Control::StopListening);
+
+    #[test]
+    fn stop_listening_is_heard_with_voice_rules_off() {
+        assert_eq!(
+            apply_rules(false, "Thanks. Stop listening.".into()),
+            ("Thanks.".into(), false, STOP)
+        );
+        assert_eq!(
+            apply_rules(false, "Stop listening.".into()),
+            (String::new(), false, STOP)
+        );
+        // Rules off: no formatting, no send.
+        assert_eq!(
+            apply_rules(false, "Okay. Send.".into()),
+            ("Okay. Send.".into(), false, None)
+        );
+    }
+
+    #[test]
+    fn stop_listening_with_voice_rules_on_keeps_formatting_and_send() {
+        assert_eq!(
+            apply_rules(true, "Okay. Send. Stop listening.".into()),
+            ("Okay.".into(), true, STOP)
+        );
+        assert_eq!(
+            apply_rules(true, "Hello new line world".into()),
+            ("Hello\nworld".into(), false, None)
+        );
+    }
+
+    #[test]
+    fn stop_listening_mid_sentence_is_plain_text() {
+        for formatting in [false, true] {
+            let text = "I will stop listening to music.";
+            assert_eq!(
+                apply_rules(formatting, text.into()),
+                (text.into(), false, None),
+                "formatting={formatting}"
+            );
+        }
+        assert_eq!(
+            apply_rules(true, String::new()),
+            (String::new(), false, None)
+        );
+    }
+
+    #[test]
+    fn stop_listening_ends_the_session_once_after_its_text_is_pasted() {
+        let mut state = WorkerState::default();
+        assert!(state.accepts());
+        let after = state.on_report(Some(SessionReport {
+            pasted: Some(pasted(A, "Thanks.", false)),
+            control: STOP,
+            ..SessionReport::default()
+        }));
+        assert!(after.end_session);
+        assert_eq!(state.last, last(A, "Thanks."), "its text was pasted first");
+        assert!(!state.accepts(), "speech after it is dropped");
+        let again = state.on_report(Some(SessionReport {
+            control: STOP,
+            ..SessionReport::default()
+        }));
+        assert!(!again.end_session, "asks only once");
+    }
+
+    #[test]
+    fn a_bare_stop_listening_pastes_nothing_and_ends() {
+        let mut state = WorkerState::default();
+        let after = state.on_report(Some(SessionReport {
+            control: STOP,
+            ..SessionReport::default()
+        }));
+        assert!(after.end_session);
+        assert_eq!(state.last, None);
     }
 }
