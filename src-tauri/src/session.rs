@@ -32,7 +32,7 @@ use log::{debug, error, info, warn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use voice_rules::Control;
 
@@ -42,6 +42,9 @@ pub(crate) const FOCUS_CHANGED: &str = "The focused window changed after you sta
 
 /// How much of the text pasted into a window is kept for spacing decisions.
 const TAIL_CHARS: usize = 64;
+
+/// How often the optional safety timer looks at the session.
+const SAFETY_TIMER_TICK: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
 // Pure decisions
@@ -74,6 +77,12 @@ fn focus_allows_paste(guard: bool, at_onset: Option<u64>, now: Option<u64>) -> b
         return true;
     }
     matches!((at_onset, now), (Some(onset), Some(now)) if onset == now)
+}
+
+/// The optional safety timeout (owner decision 3): end the session after
+/// `timeout_s` with no speech. 0 is off and never fires.
+fn safety_timeout_due(timeout_s: u64, last_speech: Instant, now: Instant) -> bool {
+    timeout_s > 0 && now.saturating_duration_since(last_speech) >= Duration::from_secs(timeout_s)
 }
 
 /// What this session last pasted into one window since that window's last
@@ -270,13 +279,38 @@ impl WorkerState {
 // The live session
 // ---------------------------------------------------------------------------
 
-/// State shared between a session's worker and its stop path.
-#[derive(Default)]
+/// State shared between a session's worker, its timer and its stop path.
 struct Shared {
     /// The microphone is still recording for this session.
     listening: AtomicBool,
     /// The last delivery left a notice on the overlay.
     notice_showing: AtomicBool,
+    /// When speech last began or an utterance last ended.
+    last_speech: Mutex<Instant>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            listening: AtomicBool::new(true),
+            notice_showing: AtomicBool::new(false),
+            last_speech: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn heard_speech(&self) {
+        *self
+            .last_speech
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    fn last_speech(&self) -> Instant {
+        *self
+            .last_speech
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct LiveSession {
@@ -315,9 +349,12 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
 
     let (segments, received) = mpsc::channel();
     let latest_onset = Arc::new(Mutex::new(None));
+    let shared = Arc::new(Shared::new());
     let probe: OnsetProbe = {
         let latest = Arc::clone(&latest_onset);
+        let shared = Arc::clone(&shared);
         Arc::new(move || {
+            shared.heard_speech();
             let window = utils::foreground_window_id();
             *latest.lock().unwrap_or_else(PoisonError::into_inner) = window;
             window
@@ -366,10 +403,6 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
 
     let id = SESSION_IDS.fetch_add(1, Ordering::SeqCst) + 1;
     let cancel_generation = rm.cancel_generation();
-    let shared = Arc::new(Shared {
-        listening: AtomicBool::new(true),
-        ..Shared::default()
-    });
     let worker = {
         let app = app.clone();
         let shared = Arc::clone(&shared);
@@ -390,6 +423,7 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
         }
     };
 
+    spawn_safety_timer(app, id, settings.session_safety_timeout_s, &shared);
     *live() = Some(LiveSession {
         id,
         binding_id: binding_id.to_string(),
@@ -401,6 +435,34 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
     });
     shortcut::register_cancel_shortcut(app);
     info!("Session {id} listening");
+}
+
+/// Off by default. When set, ends the session through `EndSession` after
+/// `timeout_s` with no speech; the stop path plays the end beep.
+fn spawn_safety_timer(app: &AppHandle, id: u64, timeout_s: u64, shared: &Arc<Shared>) {
+    if timeout_s == 0 {
+        return;
+    }
+    let app = app.clone();
+    let shared = Arc::clone(shared);
+    let spawned = std::thread::Builder::new()
+        .name("voice-session-timer".into())
+        .spawn(move || loop {
+            std::thread::sleep(SAFETY_TIMER_TICK);
+            if !shared.listening.load(Ordering::SeqCst) {
+                return;
+            }
+            if safety_timeout_due(timeout_s, shared.last_speech(), Instant::now()) {
+                info!("Session {id}: no speech for {timeout_s}s; ending it");
+                if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+                    coordinator.notify_end_session(id);
+                }
+                return;
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("Session {id}: safety timer did not start: {e:?}");
+    }
 }
 
 /// Delivers the session's utterances one at a time, in the order they were
@@ -429,6 +491,7 @@ fn run_worker(
             continue;
         }
         delivered += 1;
+        shared.heard_speech();
         let settings = get_settings(&app);
         set_tray_state(&app, TrayIconState::Transcribing);
         utils::show_transcribing_overlay(&app);
@@ -830,5 +893,39 @@ mod tests {
         }));
         assert!(after.end_session);
         assert_eq!(state.last, None);
+    }
+
+    #[test]
+    fn safety_timeout_off_never_fires() {
+        let t0 = Instant::now();
+        let much_later = t0 + Duration::from_secs(30 * 24 * 3600);
+        assert!(!safety_timeout_due(0, t0, much_later));
+        assert_eq!(get_default_settings().session_safety_timeout_s, 0);
+    }
+
+    #[test]
+    fn safety_timeout_fires_after_that_long_without_speech() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        assert!(!safety_timeout_due(600, t0, t0 + s(599)));
+        assert!(safety_timeout_due(600, t0, t0 + s(600)));
+        assert!(safety_timeout_due(600, t0, t0 + s(601)));
+        // Speech later than now (clock read in a different order) never fires.
+        assert!(!safety_timeout_due(600, t0 + s(10), t0));
+    }
+
+    #[test]
+    fn speech_restarts_the_safety_timeout() {
+        let shared = Shared::new();
+        let before = shared.last_speech();
+        std::thread::sleep(Duration::from_millis(5));
+        shared.heard_speech();
+        let after = shared.last_speech();
+        assert!(after > before);
+        assert!(!safety_timeout_due(
+            1,
+            after,
+            after + Duration::from_millis(999)
+        ));
     }
 }
