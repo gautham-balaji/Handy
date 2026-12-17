@@ -878,6 +878,21 @@ fn should_send_auto_submit(auto_submit: bool, paste_method: PasteMethod) -> bool
     auto_submit && paste_method != PasteMethod::None
 }
 
+/// Whether to press the submit key after a paste: when auto-submit is on, or
+/// when this one paste asks for it. Never with `PasteMethod::None`.
+fn should_submit(auto_submit: bool, force_submit: bool, paste_method: PasteMethod) -> bool {
+    should_send_auto_submit(auto_submit || force_submit, paste_method)
+}
+
+/// Per-paste options for [`paste_with_options`]. The default pastes exactly
+/// as [`paste`] does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteOptions {
+    /// Press the configured auto-submit key (Enter, Ctrl+Enter, ...) after
+    /// this paste even when the auto-submit setting is off.
+    pub force_submit: bool,
+}
+
 /// What [`paste`] did with the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteOutcome {
@@ -900,6 +915,15 @@ fn sends_keys(paste_method: PasteMethod) -> bool {
 /// Pastes `text` into the focused app. Call from a worker thread, never the main
 /// thread: it sleeps between steps (input injection hops via `with_enigo`).
 pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String> {
+    paste_with_options(text, app_handle, PasteOptions::default())
+}
+
+/// [`paste`], with per-paste [`PasteOptions`].
+pub fn paste_with_options(
+    text: String,
+    app_handle: AppHandle,
+    options: PasteOptions,
+) -> Result<PasteOutcome, String> {
     let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let settings = get_settings(&app_handle);
 
@@ -908,7 +932,7 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String
     // paste still runs as usual; only what Handy reports changes.
     let blocked =
         sends_keys(settings.paste_method) && crate::utils::foreground_window_is_elevated();
-    let result = paste_as_configured(text, app_handle, settings);
+    let result = paste_as_configured(text, app_handle, settings, options);
     if !blocked {
         return result.map(|()| PasteOutcome::Pasted);
     }
@@ -922,8 +946,10 @@ fn paste_as_configured(
     text: String,
     app_handle: AppHandle,
     settings: AppSettings,
+    options: PasteOptions,
 ) -> Result<(), String> {
     let paste_method = settings.paste_method;
+    let submit = should_submit(settings.auto_submit, options.force_submit, paste_method);
     let paste_delay_ms = settings.paste_delay_ms;
     let paste_delay_after_ms = settings.paste_delay_after_ms;
 
@@ -963,7 +989,7 @@ fn paste_as_configured(
                 // Runs entirely on the main thread, as it requires.
                 let (text, app) = (text.clone(), app_handle.clone());
                 let (auto_submit, auto_submit_key, clipboard_handling) = (
-                    settings.auto_submit,
+                    submit,
                     settings.auto_submit_key,
                     settings.clipboard_handling,
                 );
@@ -1003,7 +1029,7 @@ fn paste_as_configured(
         }
     }
 
-    if should_send_auto_submit(settings.auto_submit, paste_method) {
+    if submit {
         std::thread::sleep(Duration::from_millis(50));
         let auto_submit_key = settings.auto_submit_key;
         if let Err(error) = with_enigo(&app_handle, move |enigo| {
@@ -1138,6 +1164,48 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
         assert!(should_send_auto_submit(true, PasteMethod::Direct));
         assert!(should_send_auto_submit(true, PasteMethod::CtrlShiftV));
         assert!(should_send_auto_submit(true, PasteMethod::ShiftInsert));
+    }
+
+    const ALL_PASTE_METHODS: [PasteMethod; 6] = [
+        PasteMethod::CtrlV,
+        PasteMethod::Direct,
+        PasteMethod::None,
+        PasteMethod::ShiftInsert,
+        PasteMethod::CtrlShiftV,
+        PasteMethod::ExternalScript,
+    ];
+
+    #[test]
+    fn submit_without_force_follows_auto_submit_setting() {
+        for method in ALL_PASTE_METHODS {
+            for auto_submit in [false, true] {
+                assert_eq!(
+                    should_submit(auto_submit, false, method),
+                    should_send_auto_submit(auto_submit, method),
+                    "{method:?}, auto_submit={auto_submit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn force_submit_submits_with_setting_off() {
+        assert!(should_submit(false, true, PasteMethod::CtrlV));
+        assert!(should_submit(false, true, PasteMethod::Direct));
+        assert!(should_submit(false, true, PasteMethod::CtrlShiftV));
+        assert!(should_submit(false, true, PasteMethod::ShiftInsert));
+        assert!(should_submit(true, true, PasteMethod::CtrlV));
+    }
+
+    #[test]
+    fn force_submit_still_skips_none_paste_method() {
+        assert!(!should_submit(false, true, PasteMethod::None));
+        assert!(!should_submit(true, true, PasteMethod::None));
+    }
+
+    #[test]
+    fn default_paste_options_do_not_force_submit() {
+        assert!(!PasteOptions::default().force_submit);
     }
 
     #[test]
