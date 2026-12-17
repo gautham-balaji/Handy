@@ -576,6 +576,46 @@ pub struct AppSettings {
     /// formatting, trailing "send") on the text before it is pasted.
     #[serde(default)]
     pub voice_rules_enabled: bool,
+    /// handy-voice, backend-only: a toggle press starts a hands-free session
+    /// that pastes each utterance as it ends, instead of a single recording.
+    #[serde(default)]
+    pub session_mode_enabled: bool,
+    /// handy-voice session: silence after speech that ends an utterance, VAD
+    /// hangover included.
+    #[serde(default = "default_session_silence_ms")]
+    pub session_silence_ms: u64,
+    /// handy-voice session: utterances with less voice than this are dropped
+    /// (keyboard clicks, coughs).
+    #[serde(default = "default_session_min_speech_ms")]
+    pub session_min_speech_ms: u64,
+    /// handy-voice session: an utterance longer than this is cut at the next
+    /// pause, so a monologue still pastes in pieces.
+    #[serde(default = "default_session_max_utterance_s")]
+    pub session_max_utterance_s: u64,
+    /// handy-voice session: end the session after this long with no speech;
+    /// 0 is off.
+    #[serde(default)]
+    pub session_safety_timeout_s: u64,
+    /// handy-voice session: if the foreground window changed since an
+    /// utterance started, keep it in history but do not paste or submit it.
+    #[serde(default = "default_session_focus_guard")]
+    pub session_focus_guard: bool,
+}
+
+fn default_session_silence_ms() -> u64 {
+    1200
+}
+
+fn default_session_min_speech_ms() -> u64 {
+    300
+}
+
+fn default_session_max_utterance_s() -> u64 {
+    45
+}
+
+fn default_session_focus_guard() -> bool {
+    true
 }
 
 fn default_model() -> String {
@@ -1081,6 +1121,12 @@ pub fn get_default_settings() -> AppSettings {
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
         voice_rules_enabled: false,
+        session_mode_enabled: false,
+        session_silence_ms: default_session_silence_ms(),
+        session_min_speech_ms: default_session_min_speech_ms(),
+        session_max_utterance_s: default_session_max_utterance_s(),
+        session_safety_timeout_s: 0,
+        session_focus_guard: default_session_focus_guard(),
     }
 }
 
@@ -1572,6 +1618,41 @@ mod tests {
         let on: AppSettings =
             serde_json::from_value(serde_json::json!({ "voice_rules_enabled": true })).unwrap();
         assert!(on.voice_rules_enabled);
+    }
+
+    fn assert_session_defaults(settings: &AppSettings) {
+        assert!(!settings.session_mode_enabled);
+        assert_eq!(settings.session_silence_ms, 1200);
+        assert_eq!(settings.session_min_speech_ms, 300);
+        assert_eq!(settings.session_max_utterance_s, 45);
+        assert_eq!(settings.session_safety_timeout_s, 0);
+        assert!(settings.session_focus_guard);
+    }
+
+    #[test]
+    fn session_mode_is_off_by_default_and_old_stores_still_load() {
+        assert_session_defaults(&get_default_settings());
+        // A store from before session mode has none of its keys.
+        let old: AppSettings =
+            serde_json::from_value(serde_json::json!({ "voice_rules_enabled": true })).unwrap();
+        assert!(old.voice_rules_enabled);
+        assert_session_defaults(&old);
+
+        let stored: AppSettings = serde_json::from_value(serde_json::json!({
+            "session_mode_enabled": true,
+            "session_silence_ms": 900,
+            "session_min_speech_ms": 200,
+            "session_max_utterance_s": 30,
+            "session_safety_timeout_s": 600,
+            "session_focus_guard": false,
+        }))
+        .unwrap();
+        assert!(stored.session_mode_enabled);
+        assert_eq!(stored.session_silence_ms, 900);
+        assert_eq!(stored.session_min_speech_ms, 200);
+        assert_eq!(stored.session_max_utterance_s, 30);
+        assert_eq!(stored.session_safety_timeout_s, 600);
+        assert!(!stored.session_focus_guard);
     }
 
     /// Frozen snapshot of a real v0.9.0-era settings store, as written to

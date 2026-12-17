@@ -1181,7 +1181,37 @@ overlay_style?: OverlayStyle;
  * handy-voice, backend-only: run the `voice_rules` engine (spoken
  * formatting, trailing "send") on the text before it is pasted.
  */
-voice_rules_enabled?: boolean }
+voice_rules_enabled?: boolean; 
+/**
+ * handy-voice, backend-only: a toggle press starts a hands-free session
+ * that pastes each utterance as it ends, instead of a single recording.
+ */
+session_mode_enabled?: boolean; 
+/**
+ * handy-voice session: silence after speech that ends an utterance, VAD
+ * hangover included.
+ */
+session_silence_ms?: number; 
+/**
+ * handy-voice session: utterances with less voice than this are dropped
+ * (keyboard clicks, coughs).
+ */
+session_min_speech_ms?: number; 
+/**
+ * handy-voice session: an utterance longer than this is cut at the next
+ * pause, so a monologue still pastes in pieces.
+ */
+session_max_utterance_s?: number; 
+/**
+ * handy-voice session: end the session after this long with no speech;
+ * 0 is off.
+ */
+session_safety_timeout_s?: number; 
+/**
+ * handy-voice session: if the foreground window changed since an
+ * utterance started, keep it in history but do not paste or submit it.
+ */
+session_focus_guard?: boolean }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
 export type AutoUnavailableReason = 
