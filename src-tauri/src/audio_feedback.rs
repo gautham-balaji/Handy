@@ -46,9 +46,16 @@ fn get_sound_base_dir(settings: &AppSettings) -> tauri::path::BaseDirectory {
     }
 }
 
+/// Whether a start/stop sound plays: when audio feedback is on, or always for
+/// a handy-voice session's start and end beeps, which are the mic-is-live cue
+/// (owner decision 12).
+fn feedback_plays(audio_feedback: bool, session_cue: bool) -> bool {
+    audio_feedback || session_cue
+}
+
 pub fn play_feedback_sound(app: &AppHandle, sound_type: SoundType) {
     let settings = settings::get_settings(app);
-    if !settings.audio_feedback {
+    if !feedback_plays(settings.audio_feedback, false) {
         return;
     }
     if let Some(path) = resolve_sound_path(app, &settings, sound_type) {
@@ -58,11 +65,28 @@ pub fn play_feedback_sound(app: &AppHandle, sound_type: SoundType) {
 
 pub fn play_feedback_sound_blocking(app: &AppHandle, sound_type: SoundType) {
     let settings = settings::get_settings(app);
-    if !settings.audio_feedback {
+    if !feedback_plays(settings.audio_feedback, false) {
         return;
     }
     if let Some(path) = resolve_sound_path(app, &settings, sound_type) {
         play_sound_blocking(app, &path);
+    }
+}
+
+/// handy-voice: a session's start (`Start`) or end (`Stop`) beep, played
+/// even when audio feedback is off. Never used per utterance.
+#[allow(dead_code)] // called by the session worker in the next commit
+pub fn play_session_sound(app: &AppHandle, sound_type: SoundType, blocking: bool) {
+    let settings = settings::get_settings(app);
+    if !feedback_plays(settings.audio_feedback, true) {
+        return;
+    }
+    if let Some(path) = resolve_sound_path(app, &settings, sound_type) {
+        if blocking {
+            play_sound_blocking(app, &path);
+        } else {
+            play_sound_async(app, path);
+        }
     }
 }
 
@@ -138,4 +162,37 @@ fn play_audio_file(
     player.sleep_until_end();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_beeps_play_even_with_audio_feedback_off() {
+        assert!(!feedback_plays(false, false));
+        assert!(feedback_plays(true, false));
+        assert!(feedback_plays(false, true));
+        assert!(feedback_plays(true, true));
+    }
+
+    /// The session's end beep must sound different from its start beep.
+    #[test]
+    fn start_and_end_beeps_are_different_sounds() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for theme in [SoundTheme::Marimba, SoundTheme::Pop, SoundTheme::Custom] {
+            let settings = AppSettings {
+                sound_theme: theme,
+                ..settings::get_default_settings()
+            };
+            let start = get_sound_path(&settings, SoundType::Start);
+            let stop = get_sound_path(&settings, SoundType::Stop);
+            assert_ne!(start, stop, "{theme:?}");
+            if theme != SoundTheme::Custom {
+                let start = std::fs::read(base.join(&start)).unwrap();
+                let stop = std::fs::read(base.join(&stop)).unwrap();
+                assert_ne!(start, stop, "{theme:?}: bundled files differ");
+            }
+        }
+    }
 }

@@ -528,7 +528,10 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // only chooses Top vs Bottom placement. Checked here (off the main thread)
     // so the common overlay-disabled case never pays for a main-thread hop.
     let settings = settings::get_settings(app_handle);
-    if settings.overlay_style == OverlayStyle::None {
+    if !overlay_shows(
+        settings.overlay_style != OverlayStyle::None,
+        session_overlay_active(),
+    ) {
         return;
     }
     OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
@@ -637,7 +640,7 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
 /// first sample chunk. Audio feedback uses the same backend readiness signal,
 /// but this targeted event is skipped when overlays are disabled.
 pub fn emit_recording_ready(app_handle: &AppHandle) {
-    if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+    if !overlay_enabled_now() {
         return;
     }
 
@@ -674,7 +677,7 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
 /// [`NOTICE_HOLD`] unless something newer has shown. With the overlay off, it
 /// still hides the session's overlay in case the setting changed mid-session.
 pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
-    if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+    if !overlay_enabled_now() {
         hide_recording_overlay(app_handle);
         return;
     }
@@ -693,7 +696,10 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
         std::thread::spawn(move || {
             std::thread::sleep(NOTICE_HOLD);
             if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation {
-                hide_recording_overlay(&handle);
+                match after_notice(session_overlay_active()) {
+                    AfterNotice::Hide => hide_recording_overlay(&handle),
+                    AfterNotice::ShowRecording => show_recording_overlay(&handle),
+                }
             }
         });
     });
@@ -814,6 +820,51 @@ static OVERLAY_ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 static LAYER_SHELL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// handy-voice: set while a hands-free session is live. The session's overlay
+/// is the mic-is-live cue, so it shows even when `overlay_style` is None
+/// (owner decision 12).
+static SESSION_OVERLAY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the overlay shows: the style shows it, or a live session needs it.
+fn overlay_shows(style_shows: bool, session_live: bool) -> bool {
+    style_shows || session_live
+}
+
+/// [`overlay_shows`] for the cached style flag.
+fn overlay_enabled_now() -> bool {
+    overlay_shows(
+        OVERLAY_ENABLED.load(Ordering::Relaxed),
+        session_overlay_active(),
+    )
+}
+
+fn session_overlay_active() -> bool {
+    SESSION_OVERLAY.load(Ordering::SeqCst)
+}
+
+/// handy-voice: a live session shows the overlay whatever `overlay_style`
+/// says; clear it when the session ends.
+#[allow(dead_code)] // called by the session worker in the next commit
+pub fn set_session_overlay(live: bool) {
+    SESSION_OVERLAY.store(live, Ordering::SeqCst);
+}
+
+/// What the overlay does once a notice has been shown for [`NOTICE_HOLD`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterNotice {
+    Hide,
+    /// A session is still listening: back to the recording pill.
+    ShowRecording,
+}
+
+fn after_notice(session_live: bool) -> AfterNotice {
+    if session_live {
+        AfterNotice::ShowRecording
+    } else {
+        AfterNotice::Hide
+    }
+}
+
 /// Update the cached overlay-enabled flag. Called from `lib.rs` at
 /// startup after settings load, and from `change_overlay_style_setting`
 /// whenever the user changes whether the overlay is shown.
@@ -830,7 +881,7 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
     // directly characterized; see issue #1279 for the investigation).
     // For users with `overlay_style: none` (the Linux default) this skip
     // eliminates the upstream driver of that accumulation.
-    if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+    if !overlay_enabled_now() {
         return;
     }
 
@@ -863,6 +914,20 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_session_shows_the_overlay_even_when_the_style_hides_it() {
+        assert!(!overlay_shows(false, false), "style None, no session");
+        assert!(overlay_shows(true, false), "style shown, no session");
+        assert!(overlay_shows(false, true), "style None, session live");
+        assert!(overlay_shows(true, true));
+    }
+
+    #[test]
+    fn a_notice_returns_to_the_recording_pill_while_a_session_listens() {
+        assert_eq!(after_notice(false), AfterNotice::Hide);
+        assert_eq!(after_notice(true), AfterNotice::ShowRecording);
+    }
 
     #[test]
     fn a_notice_keeps_the_size_of_its_session() {
