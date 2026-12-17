@@ -572,6 +572,10 @@ pub struct AppSettings {
     /// `overlay_position` (position `none` → style `None`).
     #[serde(default = "default_overlay_style")]
     pub overlay_style: OverlayStyle,
+    /// handy-voice, backend-only: run the `voice_rules` engine (spoken
+    /// formatting, trailing "send") on the text before it is pasted.
+    #[serde(default)]
+    pub voice_rules_enabled: bool,
 }
 
 fn default_model() -> String {
@@ -1076,6 +1080,7 @@ pub fn get_default_settings() -> AppSettings {
         language_detection: LanguageDetectionMode::default(),
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
+        voice_rules_enabled: false,
     }
 }
 
@@ -1557,6 +1562,16 @@ mod tests {
         assert!(settings.filler_word_removal_enabled);
         // Bindings default to empty; the load path merges the real defaults in.
         assert!(settings.bindings.is_empty());
+    }
+
+    #[test]
+    fn voice_rules_are_off_by_default_and_stored_flag_is_read() {
+        assert!(!get_default_settings().voice_rules_enabled);
+        let missing: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!missing.voice_rules_enabled);
+        let on: AppSettings =
+            serde_json::from_value(serde_json::json!({ "voice_rules_enabled": true })).unwrap();
+        assert!(on.voice_rules_enabled);
     }
 
     /// Frozen snapshot of a real v0.9.0-era settings store, as written to

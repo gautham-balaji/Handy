@@ -942,6 +942,33 @@ pub fn paste_with_options(
     Ok(PasteOutcome::Blocked)
 }
 
+/// Presses the configured auto-submit key without pasting anything, for a
+/// transcript that asked to submit but left no text (a lone "send"). Does
+/// nothing with `PasteMethod::None`. `Pasted` here means the key was sent.
+pub fn submit_without_paste(app_handle: AppHandle) -> Result<PasteOutcome, String> {
+    let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let settings = get_settings(&app_handle);
+    if !should_submit(false, true, settings.paste_method) {
+        info!("PasteMethod::None selected - skipping submit");
+        return Ok(PasteOutcome::Pasted);
+    }
+
+    // The submit key is a keystroke whatever the paste method, so an elevated
+    // window drops it just like a keyboard paste.
+    let blocked = crate::utils::foreground_window_is_elevated();
+    let auto_submit_key = settings.auto_submit_key;
+    let result = with_enigo(&app_handle, move |enigo| {
+        send_return_key(enigo, auto_submit_key)
+    });
+    if !blocked {
+        return result.map(|()| PasteOutcome::Pasted);
+    }
+    if let Err(e) = result {
+        log::warn!("Submit into an elevated window failed: {e}");
+    }
+    Ok(PasteOutcome::Blocked)
+}
+
 fn paste_as_configured(
     text: String,
     app_handle: AppHandle,

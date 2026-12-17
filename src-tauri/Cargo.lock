@@ -2525,6 +2525,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "transcribe-cpp",
+ "voice-rules",
  "webkit2gtk-sys",
  "webview2-com",
  "whatlang",
@@ -7664,6 +7665,10 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
+
+[[package]]
+name = "voice-rules"
+version = "0.1.0"
 
 [[package]]
 name = "vswhom"

@@ -96,6 +96,9 @@ tauri-plugin-dialog = "2.6"
 hf-hub = { git = "https://github.com/cjpais/hf-hub", branch = "cancellable-downloads", features = [
   "tokio",
 ] }
+# handy-voice: spoken formatting and "send" rules (off unless
+# `voice_rules_enabled` is set). Lives outside this checkout.
+voice-rules = { path = "../../rules-engine" }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"

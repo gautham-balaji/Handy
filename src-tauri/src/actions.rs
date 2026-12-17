@@ -98,6 +98,29 @@ fn finish_without_text(
     emit_transcription_complete(app, empty_outcome(input_silent), sample_count, stop_time);
 }
 
+/// handy-voice: when `enabled`, runs the `voice_rules` engine (spoken
+/// formatting, trailing "send") on the text about to be pasted. Returns the
+/// text to paste and whether to press the submit key after it. Disabled, the
+/// text passes through unchanged and nothing extra is submitted.
+fn apply_voice_rules(enabled: bool, text: String) -> (String, bool) {
+    if !enabled || text.is_empty() {
+        return (text, false);
+    }
+    let out = voice_rules::process(&text, &voice_rules::Config::default());
+    let changed = out.text != text;
+    if changed || out.submit {
+        // Lengths only: no transcript content in the log.
+        debug!(
+            "Voice rules applied: text changed={}, submit={} ({} -> {} chars)",
+            changed,
+            out.submit,
+            text.chars().count(),
+            out.text.chars().count()
+        );
+    }
+    (out.text, out.submit)
+}
+
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Deadline for the whole post-processing step, retries included. The HTTP
@@ -885,7 +908,15 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             };
 
-                            if final_text.is_empty() {
+                            // handy-voice rules, like the hook, change only
+                            // what gets pasted; history keeps the raw text.
+                            let (final_text, force_submit) = apply_voice_rules(
+                                get_settings(&ah).voice_rules_enabled,
+                                final_text,
+                            );
+
+                            // A lone "send" leaves no text but still submits.
+                            if final_text.is_empty() && !force_submit {
                                 finish_without_text(&ah, input_silent, sample_count, stop_time);
                             } else {
                                 let ah_clone = ah.clone();
@@ -913,46 +944,56 @@ impl ShortcutAction for TranscribeAction {
                                         // UI while this paste ran.
                                         let owns_ui =
                                             || RECORDING_SESSION.load(Ordering::SeqCst) == session;
-                                        let (outcome, notice) =
-                                            match utils::paste(final_text, ah_clone.clone()) {
-                                                Ok(utils::PasteOutcome::Pasted) => {
-                                                    debug!(
-                                                        "Text pasted successfully in {:?}",
-                                                        paste_time.elapsed()
+                                        let pasted = if final_text.is_empty() {
+                                            utils::submit_without_paste(ah_clone.clone())
+                                        } else if force_submit {
+                                            utils::paste_with_options(
+                                                final_text,
+                                                ah_clone.clone(),
+                                                utils::PasteOptions { force_submit },
+                                            )
+                                        } else {
+                                            utils::paste(final_text, ah_clone.clone())
+                                        };
+                                        let (outcome, notice) = match pasted {
+                                            Ok(utils::PasteOutcome::Pasted) => {
+                                                debug!(
+                                                    "Text pasted successfully in {:?}",
+                                                    paste_time.elapsed()
+                                                );
+                                                // Leave a newer session's notice alone.
+                                                if owns_ui() {
+                                                    notices::clear(
+                                                        &ah_clone,
+                                                        NoticeSource::Dictation,
                                                     );
-                                                    // Leave a newer session's notice alone.
-                                                    if owns_ui() {
-                                                        notices::clear(
-                                                            &ah_clone,
-                                                            NoticeSource::Dictation,
-                                                        );
-                                                    }
-                                                    let notice = post_process_failed.then(|| {
-                                                        Notice::new(
-                                                            NoticeCode::PostProcessFailed,
-                                                            NoticeSource::Dictation,
-                                                        )
-                                                    });
-                                                    (TranscriptionOutcome::Typed, notice)
                                                 }
-                                                Ok(utils::PasteOutcome::Blocked) => (
+                                                let notice = post_process_failed.then(|| {
+                                                    Notice::new(
+                                                        NoticeCode::PostProcessFailed,
+                                                        NoticeSource::Dictation,
+                                                    )
+                                                });
+                                                (TranscriptionOutcome::Typed, notice)
+                                            }
+                                            Ok(utils::PasteOutcome::Blocked) => (
+                                                TranscriptionOutcome::Failed,
+                                                Some(Notice::new(
+                                                    NoticeCode::PasteBlockedElevated,
+                                                    NoticeSource::Dictation,
+                                                )),
+                                            ),
+                                            Err(e) => {
+                                                error!("Failed to paste transcription: {}", e);
+                                                (
                                                     TranscriptionOutcome::Failed,
                                                     Some(Notice::new(
-                                                        NoticeCode::PasteBlockedElevated,
+                                                        NoticeCode::PasteFailed,
                                                         NoticeSource::Dictation,
                                                     )),
-                                                ),
-                                                Err(e) => {
-                                                    error!("Failed to paste transcription: {}", e);
-                                                    (
-                                                        TranscriptionOutcome::Failed,
-                                                        Some(Notice::new(
-                                                            NoticeCode::PasteFailed,
-                                                            NoticeSource::Dictation,
-                                                        )),
-                                                    )
-                                                }
-                                            };
+                                                )
+                                            }
+                                        };
                                         match (owns_ui(), notice) {
                                             (true, Some(notice)) => {
                                                 notices::raise(&ah_clone, notice)
@@ -1113,9 +1154,9 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_unless_cancelled, is_blank_transcription, non_blank_post_processed_text,
-        post_process_transcription, should_use_streaming_overlay, strip_invisible_chars,
-        strip_think_block, PostProcessOutcome,
+        apply_voice_rules, complete_unless_cancelled, is_blank_transcription,
+        non_blank_post_processed_text, post_process_transcription, should_use_streaming_overlay,
+        strip_invisible_chars, strip_think_block, PostProcessOutcome,
     };
     use crate::settings::{get_default_settings, AppSettings, OverlayStyle};
     use std::future;
@@ -1125,6 +1166,39 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    fn rules(enabled: bool, text: &str) -> (String, bool) {
+        apply_voice_rules(enabled, text.to_string())
+    }
+
+    #[test]
+    fn voice_rules_disabled_pass_text_through() {
+        for text in ["Sounds good. Send.", "Hello new line world", "Send.", ""] {
+            assert_eq!(rules(false, text), (text.to_string(), false), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn voice_rules_format_and_submit_when_enabled() {
+        assert_eq!(
+            rules(true, "Hello there, how are you?"),
+            ("Hello there, how are you?".to_string(), false)
+        );
+        assert_eq!(
+            rules(true, "Hello. New line. How are you?"),
+            ("Hello.\nHow are you?".to_string(), false)
+        );
+        assert_eq!(
+            rules(true, "Sounds good. Send."),
+            ("Sounds good.".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn voice_rules_lone_send_submits_without_text() {
+        assert_eq!(rules(true, "Send."), (String::new(), true));
+        assert_eq!(rules(true, ""), (String::new(), false));
+    }
 
     /// Settings that run unstructured post-processing against `base_url`.
     fn post_process_settings(base_url: &str) -> AppSettings {
