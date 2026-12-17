@@ -1,4 +1,6 @@
-use super::{AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, Segment, VadPolicy};
+use super::{
+    AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, OnsetProbe, Segment, VadPolicy,
+};
 use crate::audio_toolkit::segmenter::SegmenterConfig;
 use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
 use handy_recorder::{AudioChunk, Sink};
@@ -191,7 +193,7 @@ fn session(min_speech_ms: u64) -> (Harness, mpsc::Receiver<Segment>) {
         min_speech_ms,
         max_utterance_ms: 45_000,
     };
-    h.sink = h.sink.with_segments(config, tx);
+    h.sink = h.sink.with_segments(config, tx, None);
     (h, rx)
 }
 
@@ -228,10 +230,12 @@ fn segments_carry_every_emitted_sample_in_order() {
             Segment {
                 seq: 0,
                 samples: frames_of(&[1.0, 2.0, 3.0]),
+                onset: None,
             },
             Segment {
                 seq: 1,
                 samples: frames_of(&[4.0, 5.0, 6.0]),
+                onset: None,
             },
         ]
     );
@@ -259,6 +263,7 @@ fn a_blip_is_dropped_and_takes_no_sequence_number() {
         [Segment {
             seq: 0,
             samples: vec![2.0; 40 * FRAME],
+            onset: None,
         }]
     );
     assert!(h.sink.finish().samples.is_empty());
@@ -292,4 +297,38 @@ fn without_segments_a_long_pause_does_not_cut() {
     feed(&mut h, 0.0, 100);
     feed(&mut h, 2.0, 1);
     assert_eq!(h.sink.finish().samples, frames_of(&[1.0, 1.0, 2.0]));
+}
+
+#[test]
+fn each_segment_carries_the_probe_answer_from_its_own_onset() {
+    let mut h = harness(VadPolicy::Offline);
+    let (tx, rx) = mpsc::channel();
+    let asked = Arc::new(Mutex::new(0u64));
+    let probe: OnsetProbe = {
+        let asked = Arc::clone(&asked);
+        Arc::new(move || {
+            let mut n = asked.lock().unwrap();
+            *n += 1;
+            Some(*n * 10)
+        })
+    };
+    let config = SegmenterConfig {
+        silence_ms: 5,
+        min_speech_ms: 5,
+        max_utterance_ms: 45_000,
+    };
+    h.sink = h.sink.with_segments(config, tx, Some(probe));
+
+    feed(&mut h, 1.0, 40); // utterance: probe answers 10
+    feed(&mut h, 0.0, 3);
+    feed(&mut h, 1.0, 5); // same utterance: not asked again
+    feed(&mut h, 0.0, 10);
+    feed(&mut h, 2.0, 1); // blip: probe answers 20, then dropped
+    feed(&mut h, 0.0, 10);
+    feed(&mut h, 3.0, 40); // utterance: probe answers 30
+    feed(&mut h, 0.0, 10);
+
+    let onsets: Vec<_> = rx.try_iter().map(|s| (s.seq, s.onset)).collect();
+    assert_eq!(onsets, [(0, Some(10)), (1, Some(30))]);
+    assert_eq!(*asked.lock().unwrap(), 3);
 }

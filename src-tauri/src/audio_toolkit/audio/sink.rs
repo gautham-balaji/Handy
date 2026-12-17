@@ -86,13 +86,23 @@ pub struct Segment {
     pub seq: u64,
     /// 16 kHz mono samples that passed the VAD policy.
     pub samples: Vec<f32>,
+    /// What the [`OnsetProbe`] answered when this utterance's speech began.
+    pub onset: Option<u64>,
 }
+
+/// handy-voice: asked once per utterance, when its first speech arrives. Its
+/// answer travels with the utterance's [`Segment`] (Handy records the
+/// foreground window there, for the session focus guard).
+pub type OnsetProbe = Arc<dyn Fn() -> Option<u64> + Send + Sync + 'static>;
 
 /// A session recording's cutter and where its segments go.
 struct Segmenting {
     segmenter: Segmenter,
     segments: mpsc::Sender<Segment>,
     next_seq: u64,
+    probe: Option<OnsetProbe>,
+    /// The probe's answer for the utterance being collected.
+    onset: Option<u64>,
 }
 
 /// One recording's consumer of 16 kHz mono audio from handy-recorder. Runs on
@@ -154,11 +164,13 @@ impl CaptureSink {
     /// handy-voice session mode: cut the recording into utterances as it
     /// runs and send each on `segments`. The recorder keeps running across
     /// cuts and the detector is not reset, so no audio is lost between
-    /// segments. `finish` returns only what follows the last cut.
+    /// segments. `finish` returns only what follows the last cut. `probe`, if
+    /// given, is asked when each utterance's speech begins.
     pub fn with_segments(
         mut self,
         config: SegmenterConfig,
         segments: mpsc::Sender<Segment>,
+        probe: Option<OnsetProbe>,
     ) -> Self {
         let frame_samples = self.vad.frame_samples();
         let timing = VadTiming {
@@ -173,6 +185,8 @@ impl CaptureSink {
             segmenter: Segmenter::new(config, timing),
             segments,
             next_seq: 0,
+            probe,
+            onset: None,
         });
         self
     }
@@ -220,10 +234,16 @@ impl CaptureSink {
         let Some(seg) = self.segmenting.as_mut() else {
             return;
         };
+        // `len` samples were just emitted onto an empty buffer: this
+        // utterance's speech begins here.
+        if speech && self.samples.len() == len {
+            seg.onset = seg.probe.as_ref().and_then(|probe| probe());
+        }
         let Some(cut) = seg.segmenter.push(speech, len) else {
             return;
         };
         let samples = std::mem::take(&mut self.samples);
+        let onset = seg.onset.take();
         if !cut.keeps_audio() {
             log::debug!("Session: dropped a {}-sample blip", samples.len());
             return;
@@ -236,7 +256,15 @@ impl CaptureSink {
             samples.len(),
             cut
         );
-        if seg.segments.send(Segment { seq, samples }).is_err() {
+        if seg
+            .segments
+            .send(Segment {
+                seq,
+                samples,
+                onset,
+            })
+            .is_err()
+        {
             log::warn!("Session: segment {} has no receiver; dropped", seq);
         }
     }
