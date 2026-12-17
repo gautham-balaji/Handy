@@ -3,6 +3,7 @@ pub mod chunking;
 pub mod constants;
 pub(crate) mod cpu_engine;
 pub mod lang_id;
+pub mod segmenter;
 pub mod text;
 pub mod utils;
 pub mod vad;
