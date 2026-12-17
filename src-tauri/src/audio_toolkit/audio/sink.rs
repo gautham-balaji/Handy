@@ -5,7 +5,8 @@ use handy_recorder::{AudioChunk, Sink};
 use crate::audio_toolkit::{
     audio::AudioVisualiser,
     constants,
-    vad::{VadFrame, VoiceActivityDetector},
+    segmenter::{Segmenter, SegmenterConfig, VadTiming},
+    vad::{frames_for_duration_ms, VadFrame, VoiceActivityDetector, VAD_ONSET_MS},
 };
 
 /// How 16 kHz mono frames should be filtered for one recording session.
@@ -78,6 +79,22 @@ pub struct CapturedAudio {
     pub vad: CaptureVad,
 }
 
+/// handy-voice: one utterance cut from a session recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    /// 0, 1, 2, ... in recording order; dropped blips take no number.
+    pub seq: u64,
+    /// 16 kHz mono samples that passed the VAD policy.
+    pub samples: Vec<f32>,
+}
+
+/// A session recording's cutter and where its segments go.
+struct Segmenting {
+    segmenter: Segmenter,
+    segments: mpsc::Sender<Segment>,
+    next_seq: u64,
+}
+
 /// One recording's consumer of 16 kHz mono audio from handy-recorder. Runs on
 /// the recorder's delivery thread, never the real-time audio thread, so it
 /// can run VAD inline. Chunks are exactly one VAD frame long.
@@ -92,6 +109,8 @@ pub struct CaptureSink {
     ready: Option<mpsc::Sender<()>>,
     samples: Vec<f32>,
     heard_sound: bool,
+    /// Session mode only: cuts `samples` into utterances while recording.
+    segmenting: Option<Segmenting>,
 }
 
 /// Spectrum window at 16 kHz: 32 ms, near the overlay's ~30 Hz refresh.
@@ -128,7 +147,34 @@ impl CaptureSink {
             ready: Some(ready),
             samples: Vec::new(),
             heard_sound: false,
+            segmenting: None,
         }
+    }
+
+    /// handy-voice session mode: cut the recording into utterances as it
+    /// runs and send each on `segments`. The recorder keeps running across
+    /// cuts and the detector is not reset, so no audio is lost between
+    /// segments. `finish` returns only what follows the last cut.
+    pub fn with_segments(
+        mut self,
+        config: SegmenterConfig,
+        segments: mpsc::Sender<Segment>,
+    ) -> Self {
+        let frame_samples = self.vad.frame_samples();
+        let timing = VadTiming {
+            frame_samples,
+            onset_frames: frames_for_duration_ms(VAD_ONSET_MS, frame_samples),
+            hangover_frames: match self.policy {
+                VadPolicy::Disabled => 0,
+                policy => self.vad.hangover_for(policy),
+            },
+        };
+        self.segmenting = Some(Segmenting {
+            segmenter: Segmenter::new(config, timing),
+            segments,
+            next_seq: 0,
+        });
+        self
     }
 
     /// The detector, from a sink that never recorded (its start failed).
@@ -167,6 +213,33 @@ impl CaptureSink {
         samples.extend_from_slice(frame);
         on_audio(frame);
     }
+
+    /// Session mode: tell the segmenter what this frame was and, on a cut,
+    /// move the collected samples out as one segment (or drop a blip).
+    fn segment(&mut self, speech: bool, len: usize) {
+        let Some(seg) = self.segmenting.as_mut() else {
+            return;
+        };
+        let Some(cut) = seg.segmenter.push(speech, len) else {
+            return;
+        };
+        let samples = std::mem::take(&mut self.samples);
+        if !cut.keeps_audio() {
+            log::debug!("Session: dropped a {}-sample blip", samples.len());
+            return;
+        }
+        let seq = seg.next_seq;
+        seg.next_seq += 1;
+        log::debug!(
+            "Session: segment {} ({} samples, {:?})",
+            seq,
+            samples.len(),
+            cut
+        );
+        if seg.segments.send(Segment { seq, samples }).is_err() {
+            log::warn!("Session: segment {} has no receiver; dropped", seq);
+        }
+    }
 }
 
 impl Sink for CaptureSink {
@@ -186,20 +259,25 @@ impl Sink for CaptureSink {
 
         if self.policy == VadPolicy::Disabled {
             Self::emit(&mut self.samples, &self.on_audio, real);
+            self.segment(true, real.len());
             return;
         }
 
         // The detector needs whole frames, so the final chunk goes in with its
         // zero padding; at most one frame of silence reaches the recording.
-        match self
+        let (speech, len) = match self
             .vad
             .detector
             .push_frame(chunk.samples)
             .unwrap_or(VadFrame::Speech(chunk.samples))
         {
-            VadFrame::Speech(frame) => Self::emit(&mut self.samples, &self.on_audio, frame),
-            VadFrame::Noise => {}
-        }
+            VadFrame::Speech(frame) => {
+                Self::emit(&mut self.samples, &self.on_audio, frame);
+                (true, frame.len())
+            }
+            VadFrame::Noise => (false, chunk.samples.len()),
+        };
+        self.segment(speech, len);
     }
 }
 

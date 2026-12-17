@@ -1,4 +1,5 @@
-use super::{AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, VadPolicy};
+use super::{AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, Segment, VadPolicy};
+use crate::audio_toolkit::segmenter::SegmenterConfig;
 use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
 use handy_recorder::{AudioChunk, Sink};
 use std::sync::{mpsc, Arc, Mutex};
@@ -175,4 +176,120 @@ fn finish_returns_the_detector_for_the_next_recording() {
     let captured = h.sink.finish();
     assert_eq!(captured.vad.frame_samples(), FRAME);
     assert_eq!(captured.vad.hangover_for(VadPolicy::Streaming), 20);
+}
+
+// handy-voice session mode. The harness detector has a 10-frame (40-sample)
+// offline hangover but applies no smoothing itself; at 16 kHz, 5 ms is 80
+// samples, so a 5 ms pause is 40 samples (10 frames) of `Noise` after the
+// hangover the segmenter assumes.
+
+fn session(min_speech_ms: u64) -> (Harness, mpsc::Receiver<Segment>) {
+    let mut h = harness(VadPolicy::Offline);
+    let (tx, rx) = mpsc::channel();
+    let config = SegmenterConfig {
+        silence_ms: 5,
+        min_speech_ms,
+        max_utterance_ms: 45_000,
+    };
+    h.sink = h.sink.with_segments(config, tx);
+    (h, rx)
+}
+
+fn feed(h: &mut Harness, value: f32, frames: usize) {
+    for _ in 0..frames {
+        h.sink.process_chunk(chunk(&[value; FRAME], FRAME));
+    }
+}
+
+fn frames_of(values: &[f32]) -> Vec<f32> {
+    values.iter().flat_map(|&v| [v; FRAME]).collect()
+}
+
+#[test]
+fn segments_carry_every_emitted_sample_in_order() {
+    let (mut h, rx) = session(0);
+    feed(&mut h, 1.0, 1);
+    feed(&mut h, 2.0, 1);
+    feed(&mut h, 3.0, 1);
+    feed(&mut h, 0.0, 10); // pause: first cut
+    feed(&mut h, 4.0, 1);
+    feed(&mut h, 5.0, 1);
+    feed(&mut h, 0.0, 3); // too short to cut
+    feed(&mut h, 6.0, 1);
+    feed(&mut h, 0.0, 10); // pause: second cut
+    feed(&mut h, 7.0, 1);
+    feed(&mut h, 8.0, 1); // still speaking at stop
+
+    let segments: Vec<Segment> = rx.try_iter().collect();
+    let remainder = h.sink.finish().samples;
+    assert_eq!(
+        segments,
+        [
+            Segment {
+                seq: 0,
+                samples: frames_of(&[1.0, 2.0, 3.0]),
+            },
+            Segment {
+                seq: 1,
+                samples: frames_of(&[4.0, 5.0, 6.0]),
+            },
+        ]
+    );
+    assert_eq!(remainder, frames_of(&[7.0, 8.0]));
+
+    // Contiguous: the segments and the remainder are exactly what was
+    // emitted, with nothing lost or repeated at a cut.
+    let mut joined: Vec<f32> = segments.into_iter().flat_map(|s| s.samples).collect();
+    joined.extend(remainder);
+    assert_eq!(joined, *h.fed.lock().unwrap());
+}
+
+#[test]
+fn a_blip_is_dropped_and_takes_no_sequence_number() {
+    // 5 ms is 80 samples of voice, after the 40-sample hangover estimate.
+    let (mut h, rx) = session(5);
+    feed(&mut h, 1.0, 1);
+    feed(&mut h, 0.0, 10);
+    feed(&mut h, 2.0, 40);
+    feed(&mut h, 0.0, 10);
+
+    let segments: Vec<Segment> = rx.try_iter().collect();
+    assert_eq!(
+        segments,
+        [Segment {
+            seq: 0,
+            samples: vec![2.0; 40 * FRAME],
+        }]
+    );
+    assert!(h.sink.finish().samples.is_empty());
+}
+
+#[test]
+fn segmenting_never_resets_the_detector_between_cuts() {
+    let (mut h, rx) = session(0);
+    for _ in 0..3 {
+        feed(&mut h, 1.0, 2);
+        feed(&mut h, 0.0, 10);
+    }
+    assert_eq!(rx.try_iter().count(), 3);
+    assert_eq!(*h.resets.lock().unwrap(), 1, "only the sink's own start");
+}
+
+#[test]
+fn a_closed_segment_channel_does_not_stop_the_recording() {
+    let (mut h, rx) = session(0);
+    drop(rx);
+    feed(&mut h, 1.0, 2);
+    feed(&mut h, 0.0, 10);
+    feed(&mut h, 2.0, 1);
+    assert_eq!(h.sink.finish().samples, vec![2.0; FRAME]);
+}
+
+#[test]
+fn without_segments_a_long_pause_does_not_cut() {
+    let mut h = harness(VadPolicy::Offline);
+    feed(&mut h, 1.0, 2);
+    feed(&mut h, 0.0, 100);
+    feed(&mut h, 2.0, 1);
+    assert_eq!(h.sink.finish().samples, frames_of(&[1.0, 1.0, 2.0]));
 }
