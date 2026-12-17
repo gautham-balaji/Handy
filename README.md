@@ -126,7 +126,7 @@ This runs Handy with no window and no tray icon; control it with your shortcut o
 
 ### Transcription hook
 
-Advanced users on macOS and Linux can rewrite text right before Handy pastes it. Put an executable at `hooks/transcription` in Handy's app data folder (`~/Library/Application Support/com.pais.handy/` on macOS, `~/.local/share/com.pais.handy/` on Linux). Handy writes the text to its stdin, after any LLM post-processing, and pastes its stdout. One trailing newline is removed, and empty output pastes nothing. If the hook fails or runs longer than 30 seconds, the original text is pasted.
+Advanced users can rewrite text right before Handy pastes it. Put an executable at `hooks/transcription` in Handy's app data folder (`~/Library/Application Support/com.pais.handy/` on macOS, `~/.local/share/com.pais.handy/` on Linux, `%APPDATA%\com.pais.handy\` on Windows). Handy writes the text to its stdin, after any LLM post-processing, and pastes its stdout. One trailing newline (`\n` or `\r\n`) is removed, and empty output pastes nothing. If the hook fails or runs longer than 30 seconds, the original text is pasted.
 
 The hook doesn't get your shell's `PATH`: on macOS, Handy started from the Dock or Finder only sees `/usr/bin:/bin:/usr/sbin:/sbin`. Use absolute paths for anything else, such as `/opt/homebrew/bin/opencc`.
 
@@ -141,6 +141,17 @@ app=$(osascript -e 'tell application "System Events" to get name of first applic
 if [ "$app" = "Terminal" ]; then echo "# $(cat)"; else cat; fi
 EOF
 chmod +x transcription
+```
+
+On Windows, Handy looks in `hooks\` for `transcription.exe`, `transcription.cmd`, `transcription.bat`, `transcription.ps1` and then `transcription`, and runs the first one it finds without opening a console window. A `.ps1` script runs with `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File`. Text is passed as UTF-8, so read and write raw UTF-8 bytes rather than relying on the console code page.
+
+Example that uppercases the text (Windows, `%APPDATA%\com.pais.handy\hooks\transcription.ps1`):
+
+```powershell
+$utf8 = New-Object System.Text.UTF8Encoding $false
+$text = (New-Object System.IO.StreamReader ([Console]::OpenStandardInput(), $utf8)).ReadToEnd()
+$bytes = $utf8.GetBytes($text.ToUpper())
+[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)
 ```
 
 ## Known Issues & Current Limitations
