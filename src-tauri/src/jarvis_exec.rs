@@ -13,7 +13,8 @@
 
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use enigo::{Axis, Direction, Enigo, Key, Keyboard, Mouse};
@@ -427,6 +428,46 @@ pub(crate) enum ActionOutcome {
 
 static LIMITER: Mutex<RateLimiter> = Mutex::new(RateLimiter::new());
 
+/// Section 3.3: handy-keys does not filter injected input, so Handy's own
+/// hotkeys see the keys Jarvis sends (an injected Escape would cancel a live
+/// session). Until this time, in ms on [`guard_clock_ms`], the shortcut
+/// handler ignores hotkey presses; 0 means not at all.
+static IGNORE_HOTKEYS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// The longest the hotkey guard can stay open, whatever a caller asks.
+pub(crate) const HOTKEY_GUARD_MAX: Duration = Duration::from_secs(2);
+/// How long the guard stays open after the last injected key, for the
+/// keyboard hook to deliver it.
+const HOTKEY_GUARD_TAIL: Duration = Duration::from_millis(150);
+
+/// A monotonic clock for the hotkey guard, in ms since its first use.
+pub(crate) fn guard_clock_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The guard's end for a window of `duration` from `now_ms`, never more than
+/// [`HOTKEY_GUARD_MAX`] away.
+fn guard_until(now_ms: u64, duration: Duration) -> u64 {
+    now_ms.saturating_add(duration_ms(duration.min(HOTKEY_GUARD_MAX)))
+}
+
+/// Ignores Handy's hotkey presses from now for `duration` (capped), replacing
+/// any earlier window.
+fn ignore_hotkeys_for(duration: Duration) {
+    let until = guard_until(guard_clock_ms(), duration);
+    IGNORE_HOTKEYS_UNTIL_MS.store(until, Ordering::SeqCst);
+}
+
+/// Until when hotkey presses are ignored (see [`IGNORE_HOTKEYS_UNTIL_MS`]).
+pub(crate) fn ignore_hotkeys_until_ms() -> u64 {
+    IGNORE_HOTKEYS_UNTIL_MS.load(Ordering::SeqCst)
+}
+
 /// Runs `action`: the checks, then the input under the paste lock. Plays the
 /// error beep when the action is blocked or fails. Call from a worker
 /// thread, never the main thread.
@@ -452,8 +493,14 @@ pub(crate) fn run(app: &AppHandle, action: Action) -> ActionOutcome {
         system_beep(Beep::Error);
         return ActionOutcome::Blocked(reason);
     }
-    let result =
-        crate::clipboard::with_input(app, move |enigo| perform(&mut EnigoInjector(enigo), action));
+    let result = crate::clipboard::with_input(app, move |enigo| {
+        // Opened under the paste lock, right before the first key, and cut
+        // to a short tail after the last; the cap closes it even on a panic.
+        ignore_hotkeys_for(HOTKEY_GUARD_MAX);
+        let result = perform(&mut EnigoInjector(enigo), action);
+        ignore_hotkeys_for(HOTKEY_GUARD_TAIL);
+        result
+    });
     match result {
         Ok(()) => {
             log::debug!("jarvis action={} result=done", action_code(action));
@@ -987,6 +1034,20 @@ mod tests {
         let mut c = FakeChecks::default();
         assert_eq!(check(Action::Scroll { notches: 5 }, &mut c), Ok(()));
         assert_eq!(c.asked, ["modifiers", "cursor"]);
+    }
+
+    #[test]
+    fn hotkey_guard_window_is_capped() {
+        assert_eq!(guard_until(1000, Duration::from_millis(150)), 1150);
+        assert_eq!(guard_until(1000, Duration::from_secs(3600)), 3000);
+        assert_eq!(guard_until(u64::MAX - 5, HOTKEY_GUARD_MAX), u64::MAX);
+        assert!(HOTKEY_GUARD_TAIL < HOTKEY_GUARD_MAX);
+        // The real setter honours the cap too. No other test, and nothing at
+        // runtime yet, touches the guard; it is closed again afterwards.
+        ignore_hotkeys_for(Duration::from_secs(3600));
+        let left = ignore_hotkeys_until_ms().saturating_sub(guard_clock_ms());
+        assert!(left <= duration_ms(HOTKEY_GUARD_MAX), "{left} ms");
+        IGNORE_HOTKEYS_UNTIL_MS.store(0, Ordering::SeqCst);
     }
 
     #[test]
