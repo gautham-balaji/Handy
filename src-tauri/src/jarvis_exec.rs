@@ -623,30 +623,77 @@ impl Injector for EnigoInjector<'_> {
     }
 }
 
-/// The Windows system sounds Jarvis plays (decision 4): no new asset, and
-/// played even when Handy's audio feedback is off.
+/// The beeps Jarvis plays (decision 4): no new asset, and played even when
+/// Handy's audio feedback is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Beep {
-    /// "Critical Stop": swallowed, blocked, rate-limited or cancelled.
+    /// The "Critical Stop" system sound: swallowed, blocked, rate-limited or
+    /// cancelled.
     Error,
-    /// "Default Beep": a wake phrase alone armed the next utterance.
+    /// A short tone: a wake phrase alone armed the next utterance.
     Armed,
-    /// "Asterisk": a destructive action waits for confirmation (v1.2).
+    /// The "Asterisk" system sound: a destructive action waits for
+    /// confirmation (v1.2).
     #[allow(dead_code)] // the v1.2 confirmation; not used in v1
     Confirm,
 }
 
-/// Plays `kind` with `MessageBeep`. Silent with the "No sounds" scheme, and
-/// on other platforms.
+/// The arm tone. Some sound schemes give "Default Beep" no sound, so the arm
+/// beep is a tone instead, whatever the scheme says.
+const ARM_TONE_HZ: u32 = 880;
+const ARM_TONE_MS: u32 = 90;
+
+/// What a `Beep` sounds like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BeepSound {
+    /// A system sound through `MessageBeep`, as the user's sound scheme sets it.
+    CriticalStop,
+    Asterisk,
+    /// A tone through Win32 `Beep`, which does not depend on the sound scheme.
+    Tone {
+        hz: u32,
+        ms: u32,
+    },
+}
+
+fn beep_sound(kind: Beep) -> BeepSound {
+    match kind {
+        Beep::Error => BeepSound::CriticalStop,
+        Beep::Armed => BeepSound::Tone {
+            hz: ARM_TONE_HZ,
+            ms: ARM_TONE_MS,
+        },
+        Beep::Confirm => BeepSound::Asterisk,
+    }
+}
+
+/// Plays `kind` and returns at once. The system sounds are silent with the
+/// "No sounds" scheme; the tone plays on the default output device, so it is
+/// silent while that device is muted. Silent on other platforms.
 pub(crate) fn system_beep(kind: Beep) {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONHAND, MB_OK};
-        let style = match kind {
-            Beep::Error => MB_ICONHAND,
-            Beep::Armed => MB_OK,
-            Beep::Confirm => MB_ICONASTERISK,
+        use windows::Win32::System::Diagnostics::Debug::{Beep as Tone, MessageBeep};
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONHAND};
+        let style = match beep_sound(kind) {
+            BeepSound::CriticalStop => MB_ICONHAND,
+            BeepSound::Asterisk => MB_ICONASTERISK,
+            BeepSound::Tone { hz, ms } => {
+                // Win32 `Beep` blocks for the tone's length, so it gets its
+                // own short thread instead of holding up the caller.
+                let spawned = std::thread::Builder::new()
+                    .name("jarvis-beep".into())
+                    .spawn(move || {
+                        // SAFETY: Beep takes two integers and returns.
+                        if let Err(e) = unsafe { Tone(hz, ms) } {
+                            log::debug!("Beep failed: {e}");
+                        }
+                    });
+                if let Err(e) = spawned {
+                    log::debug!("beep thread failed to start: {e}");
+                }
+                return;
+            }
         };
         // SAFETY: MessageBeep only queues a system sound and returns.
         if let Err(e) = unsafe { MessageBeep(style) } {
@@ -655,7 +702,7 @@ pub(crate) fn system_beep(kind: Beep) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = kind;
+        let _ = beep_sound(kind);
     }
 }
 
@@ -1172,5 +1219,19 @@ mod tests {
         assert_eq!(BlockReason::Elevated.code(), "elevated");
         assert_eq!(action_code(Action::Press(KeyId::Enter)), "press");
         assert_eq!(action_code(Action::Scroll { notches: -2 }), "scroll");
+    }
+
+    /// The arm beep is a short tone, not "Default Beep", which some sound
+    /// schemes leave silent. The error beep stays "Critical Stop". Pure: no
+    /// sound is played.
+    #[test]
+    fn arm_beep_is_a_tone_whatever_the_sound_scheme() {
+        let BeepSound::Tone { hz, ms } = beep_sound(Beep::Armed) else {
+            panic!("the arm beep must be a tone");
+        };
+        assert_eq!(hz, 880);
+        assert!((80..=100).contains(&ms), "{ms} ms");
+        assert_eq!(beep_sound(Beep::Error), BeepSound::CriticalStop);
+        assert_eq!(beep_sound(Beep::Confirm), BeepSound::Asterisk);
     }
 }

@@ -456,19 +456,26 @@ transcript:
 
 ### 5.6 Beeps (decisions 1 and 4)
 
-All three are Windows system sounds through `MessageBeep`: no new asset, and they play even when Handy's audio
-feedback is off.
+None needs a new asset, and all play even when Handy's audio feedback is off.
 
-- `Beep::Error` uses `MB_ICONHAND` ("Critical Stop"): swallowed, blocked, rate-limited or cancelled.
-- `Beep::Armed` uses `MB_OK` ("Default Beep"): the wake phrase alone.
-- `Beep::Confirm` uses `MB_ICONASTERISK` ("Asterisk"), for v1.2.
+- `Beep::Error` is the system sound `MB_ICONHAND` ("Critical Stop") through `MessageBeep`: swallowed, blocked,
+  rate-limited or cancelled.
+- `Beep::Armed` is a short tone, 880 Hz for 90 ms, through Win32 `Beep`: the wake phrase alone.
+- `Beep::Confirm` is the system sound `MB_ICONASTERISK` ("Asterisk") through `MessageBeep`, for v1.2.
 
-**Assumptions to verify:**
+**Why the arm beep is a tone.** It first used `MB_OK` ("Default Beep"). In the manual test that sound was
+silent, because the owner's sound scheme assigns no sound to "Default Beep"; "Critical Stop" was heard.
+Other users can have the same scheme. Win32 `Beep` does not read the sound scheme; since Windows 7 it plays on
+the default output device.
 
-- which `windows` crate feature exposes `MessageBeep` (`Win32_System_Diagnostics_Debug` or
-  `Win32_UI_WindowsAndMessaging`);
-- that the three sounds are distinguishable in the owner's sound scheme. With the "No sounds" scheme they are
-  silent.
+- `Beep` blocks for the tone's length, so `system_beep` plays it on a short thread of its own and returns at
+  once.
+- `Beep` and `MessageBeep` are both in the `windows` feature `Win32_System_Diagnostics_Debug`; `MessageBeep`
+  also needs `Win32_UI_WindowsAndMessaging` for its style constants. Both features were already on.
+- What each `Beep` sounds like is a pure function (`beep_sound`) with its own unit test, so tests play no
+  sound.
+
+With the "No sounds" scheme the error and confirm beeps are silent; the arm tone still plays.
 
 **Known gap:** with Handy's `mute_while_recording` on (off by default), a session mutes the default output
 device (`managers/audio.rs`, `apply_mute` calls `IAudioEndpointVolume::SetMute`). The beeps are then silent

@@ -609,8 +609,8 @@ struct JarvisFinish {
 }
 
 /// handy-voice: finishes a capture that is a Jarvis command (design note
-/// 1.3). Runs, arms or swallows it; never pastes. The beeps are system
-/// sounds, played whatever the audio feedback setting says.
+/// 1.3). Runs, arms or swallows it; never pastes. The beeps
+/// (`jarvis_exec::system_beep`) play whatever the audio feedback setting says.
 fn deliver_jarvis(command: JarvisCommand, f: JarvisFinish) {
     let JarvisFinish {
         app,
