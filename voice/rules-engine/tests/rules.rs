@@ -445,14 +445,22 @@ fn doc_json_blocks() -> Vec<&'static str> {
 }
 #[test] fn rules_file_doc_example_is_the_defaults() {
     let blocks = doc_json_blocks();
-    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks.len(), 5);
     assert_eq!(json(blocks[0]), Config::default());
+    assert!(blocks[0].contains("\"jarvis_commands\"") && blocks[0].contains("\"jarvis_rate_limit\""));
     // The "mishearing a lone send" example adds seven and 7 back.
     assert!(process("Seven.", &json(blocks[1])).submit);
     let c = json(blocks[2]);
     assert_eq!(c.replacements, vec![repl("gautam", "Gautham"), repl("stop listing", "stop listening")]);
     let c = Config { enable_control: true, ..c };
     assert_eq!(process("Thanks. Stop listing.", &c).control, Some(voice_rules::Control::StopListening));
+    // The Jarvis examples: an alias and a smaller command table; then pasting unmatched words.
+    use voice_rules::{parse_command, Action, CommandParse};
+    let c = json(blocks[3]);
+    assert_eq!(parse_command("Hey Jervis, fresh tab.", &c, false).parse, CommandParse::Command(Action::NewTab));
+    assert_eq!(parse_command("Jarvis cancel", &c, false).parse, CommandParse::Command(Action::Stop));
+    assert_eq!(parse_command("Jarvis scroll down", &c, false).parse, CommandParse::Unmatched);
+    assert_eq!(parse_command("Jarvis press entre", &json(blocks[4]), false).parse, CommandParse::NotCommand);
 }
 
 // ---- diagnostics: why a "send"-like ending did not send (reason codes only)

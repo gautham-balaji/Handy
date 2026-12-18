@@ -28,7 +28,8 @@
 //!    when it has 1 to `jarvis_swallow_max_words` words, and not a command
 //!    (normal dictation) when it has more.
 
-use crate::{is_word_char, split_control, strings, Config, Control};
+use crate::{is_word_char, split_control, string_list, strings, Config, Control};
+use serde_json::{Map, Value};
 
 /// What a recognized command does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +308,159 @@ pub(crate) fn default_keys() -> Vec<(KeyId, Vec<String>)> {
         (KeyId::PageUp, strings(&["page up"])),
         (KeyId::PageDown, strings(&["page down"])),
     ]
+}
+
+/// Reads the Jarvis keys of a rules file into `cfg`. Every key is optional;
+/// a list or table replaces its default. A wrong type, an unknown command or
+/// key name, a number out of range, or one phrase listed for two different
+/// commands (or keys) is an error. Empty and punctuation-only phrases are
+/// ignored. Messages never quote the file's values.
+pub(crate) fn read_rules_file(obj: &Map<String, Value>, cfg: &mut Config) -> Result<(), String> {
+    for (key, field) in [
+        ("jarvis_wake_phrases", &mut cfg.jarvis_wake_phrases),
+        ("jarvis_name_aliases", &mut cfg.jarvis_name_aliases),
+        ("jarvis_polite_words", &mut cfg.jarvis_polite_words),
+        ("jarvis_press_words", &mut cfg.jarvis_press_words),
+        ("jarvis_confirm_words", &mut cfg.jarvis_confirm_words),
+    ] {
+        if let Some(v) = obj.get(key) {
+            *field = string_list(key, v)?;
+        }
+    }
+    for (key, field, max) in [
+        ("jarvis_arm_seconds", &mut cfg.jarvis_arm_seconds, 60),
+        (
+            "jarvis_swallow_max_words",
+            &mut cfg.jarvis_swallow_max_words,
+            20,
+        ),
+        (
+            "jarvis_confirm_timeout_ms",
+            &mut cfg.jarvis_confirm_timeout_ms,
+            60_000,
+        ),
+    ] {
+        if let Some(v) = obj.get(key) {
+            *field = whole_number(key, v, 0, max)?;
+        }
+    }
+    if let Some(v) = obj.get("jarvis_unmatched") {
+        cfg.jarvis_unmatched = match v.as_str() {
+            Some("swallow") => UnmatchedPolicy::Swallow,
+            Some("paste") => UnmatchedPolicy::Paste,
+            _ => return Err("jarvis_unmatched must be \"swallow\" or \"paste\"".to_string()),
+        };
+    }
+    if let Some(v) = obj.get("jarvis_commands") {
+        cfg.jarvis_commands = phrase_table(
+            "jarvis_commands",
+            v,
+            CommandId::from_id,
+            &CommandId::ALL.map(CommandId::id),
+        )?;
+    }
+    if let Some(v) = obj.get("jarvis_keys") {
+        cfg.jarvis_keys =
+            phrase_table("jarvis_keys", v, KeyId::from_id, &KeyId::ALL.map(KeyId::id))?;
+    }
+    if let Some(v) = obj.get("jarvis_scroll_notches") {
+        let n = &mut cfg.jarvis_scroll_notches;
+        read_numbers(
+            "jarvis_scroll_notches",
+            v,
+            [
+                ("little", &mut n.little),
+                ("normal", &mut n.normal),
+                ("lot", &mut n.lot),
+            ],
+            100,
+        )?;
+    }
+    if let Some(v) = obj.get("jarvis_rate_limit") {
+        let r = &mut cfg.jarvis_rate_limit;
+        read_numbers(
+            "jarvis_rate_limit",
+            v,
+            [
+                ("per_minute", &mut r.per_minute),
+                ("same_action_per_10s", &mut r.same_action_per_10s),
+                ("scroll_per_10s", &mut r.scroll_per_10s),
+            ],
+            1000,
+        )?;
+    }
+    check_unique("jarvis_commands", &cfg.jarvis_commands)?;
+    check_unique("jarvis_keys", &cfg.jarvis_keys)
+}
+
+fn whole_number(key: &str, v: &Value, min: u32, max: u32) -> Result<u32, String> {
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{key} must be a whole number from {min} to {max}"))
+}
+
+/// An object of named whole numbers from 1 to `max`; a missing name keeps its
+/// value and an unknown name is ignored, like the file's top-level keys.
+fn read_numbers<const N: usize>(
+    key: &str,
+    v: &Value,
+    fields: [(&str, &mut u32); N],
+    max: u32,
+) -> Result<(), String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("{key} must be an object of whole numbers"))?;
+    for (name, field) in fields {
+        if let Some(n) = obj.get(name) {
+            *field = whole_number(&format!("{key}.{name}"), n, 1, max)?;
+        }
+    }
+    Ok(())
+}
+
+/// An object that maps each name (`from_id`) to a list of phrases, sorted in
+/// the names' order so a file's key order does not matter.
+fn phrase_table<T: Copy + Ord>(
+    key: &str,
+    v: &Value,
+    from_id: fn(&str) -> Option<T>,
+    names: &[&str],
+) -> Result<Vec<(T, Vec<String>)>, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("{key} must be an object of phrase lists"))?;
+    let mut table = Vec::new();
+    for (name, phrases) in obj {
+        let id = from_id(name)
+            .ok_or_else(|| format!("{key} has an unknown name; allowed: {}", names.join(", ")))?;
+        table.push((id, string_list(&format!("{key}.{name}"), phrases)?));
+    }
+    table.sort_by_key(|(id, _)| *id);
+    Ok(table)
+}
+
+/// Fails when one phrase (after normalizing) belongs to two different names.
+fn check_unique<T: Copy + Eq>(key: &str, table: &[(T, Vec<String>)]) -> Result<(), String> {
+    let mut seen: Vec<(Vec<String>, T)> = Vec::new();
+    for (id, phrases) in table {
+        for phrase in phrases {
+            let w = words(phrase);
+            if w.is_empty() {
+                continue;
+            }
+            match seen.iter().find(|(s, _)| *s == w) {
+                Some((_, other)) if other != id => {
+                    return Err(format!(
+                        "{key} lists the same phrase under two different names"
+                    ));
+                }
+                Some(_) => {}
+                None => seen.push((w, *id)),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Recognizes a Jarvis command. `armed`: this utterance follows a wake phrase

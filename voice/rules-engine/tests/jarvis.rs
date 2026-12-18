@@ -1,7 +1,9 @@
 // Jarvis voice commands: design note voice/docs/design/jarvis-commands.md,
 // section 7.1. The Jarvis keys are at their defaults unless a test says so.
 use voice_rules::CommandParse::{self, Command, NotCommand, Unmatched, WakeOnly};
-use voice_rules::{parse_command, process, Action, Config, Control, KeyId, UnmatchedPolicy};
+use voice_rules::{
+    parse_command, process, Action, CommandId, Config, Control, KeyId, UnmatchedPolicy,
+};
 
 const fn scroll(notches: i32) -> CommandParse {
     Command(Action::Scroll { notches })
@@ -386,4 +388,255 @@ fn ids_round_trip() {
     }
     assert_eq!(KeyId::from_id("f4"), None);
     assert_eq!(voice_rules::CommandId::from_id("close_window"), None);
+}
+
+// ---- the Jarvis keys in a rules file (Config::from_json)
+
+fn json(s: &str) -> Config {
+    Config::from_json(s).unwrap_or_else(|e| panic!("{s}: {e}"))
+}
+
+fn json_err(s: &str) -> String {
+    match Config::from_json(s) {
+        Ok(_) => panic!("expected an error: {s}"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn old_rules_file_gets_the_jarvis_defaults() {
+    assert_eq!(json("{}"), Config::default());
+    let c = json(r#"{"send_phrases": ["send"], "stop_phrases": ["stop listening"]}"#);
+    assert_eq!(c.jarvis_commands, Config::default().jarvis_commands);
+    assert_eq!(
+        parse_command("Jarvis new tab", &c, false).parse,
+        Command(Action::NewTab)
+    );
+}
+
+#[test]
+fn jarvis_enabled_is_not_a_rules_file_key() {
+    // Unknown keys are ignored: the file can never turn commands on.
+    assert_eq!(json(r#"{"jarvis_enabled": true}"#), Config::default());
+}
+
+#[test]
+fn file_reads_every_key() {
+    let c = json(
+        r#"{
+        "jarvis_wake_phrases": ["computer"],
+        "jarvis_name_aliases": ["jervis"],
+        "jarvis_polite_words": ["thanks"],
+        "jarvis_arm_seconds": 6,
+        "jarvis_unmatched": "paste",
+        "jarvis_swallow_max_words": 2,
+        "jarvis_commands": {"stop": ["halt"], "new_tab": ["new tab", "fresh tab"]},
+        "jarvis_press_words": ["tap"],
+        "jarvis_keys": {"enter": ["go"]},
+        "jarvis_scroll_notches": {"lot": 20},
+        "jarvis_rate_limit": {"scroll_per_10s": 12, "something_else": 1},
+        "jarvis_confirm_timeout_ms": 3000,
+        "jarvis_confirm_words": ["sure"]
+    }"#,
+    );
+    assert_eq!(c.jarvis_wake_phrases, ["computer"]);
+    assert_eq!(c.jarvis_name_aliases, ["jervis"]);
+    assert_eq!(c.jarvis_polite_words, ["thanks"]);
+    assert_eq!(c.jarvis_arm_seconds, 6);
+    assert_eq!(c.jarvis_unmatched, UnmatchedPolicy::Paste);
+    assert_eq!(c.jarvis_swallow_max_words, 2);
+    // Sorted by command, whatever the file's order; the table is replaced.
+    assert_eq!(
+        c.jarvis_commands,
+        vec![
+            (
+                CommandId::NewTab,
+                vec!["new tab".to_string(), "fresh tab".to_string()]
+            ),
+            (CommandId::Stop, vec!["halt".to_string()]),
+        ]
+    );
+    assert_eq!(c.jarvis_press_words, ["tap"]);
+    assert_eq!(c.jarvis_keys, vec![(KeyId::Enter, vec!["go".to_string()])]);
+    let n = c.jarvis_scroll_notches;
+    assert_eq!((n.little, n.normal, n.lot), (2, 5, 20));
+    let r = c.jarvis_rate_limit;
+    assert_eq!(
+        (r.per_minute, r.same_action_per_10s, r.scroll_per_10s),
+        (30, 6, 12)
+    );
+    assert_eq!(c.jarvis_confirm_timeout_ms, 3000);
+    assert_eq!(c.jarvis_confirm_words, ["sure"]);
+    check(
+        &c,
+        false,
+        &[
+            ("Computer, fresh tab, thanks.", Command(Action::NewTab)),
+            ("Computer halt", Command(Action::Stop)),
+            ("Computer tap go", press(KeyId::Enter)),
+            ("Computer press enter", NotCommand),
+            ("Computer scroll down", NotCommand),
+            ("Computer", WakeOnly),
+            ("Jarvis new tab", NotCommand),
+        ],
+    );
+}
+
+#[test]
+fn file_phrases_added_and_removed() {
+    let c = json(r#"{"jarvis_commands": {"new_tab": ["new tab", "fresh tab"]}}"#);
+    check(
+        &c,
+        false,
+        &[
+            ("Jarvis fresh tab", Command(Action::NewTab)),
+            ("Jarvis new tab", Command(Action::NewTab)),
+            ("Jarvis scroll down", Unmatched),
+            ("Jarvis stop", Unmatched),
+        ],
+    );
+    let c = json(r#"{"jarvis_name_aliases": ["travis"]}"#);
+    check(
+        &c,
+        false,
+        &[("Hey Travis new tab", Command(Action::NewTab))],
+    );
+}
+
+#[test]
+fn file_errors() {
+    for (s, want) in [
+        (
+            r#"{"jarvis_wake_phrases": "jarvis"}"#,
+            "jarvis_wake_phrases must be a list of strings",
+        ),
+        (
+            r#"{"jarvis_polite_words": [1]}"#,
+            "jarvis_polite_words must be a list of strings",
+        ),
+        (
+            r#"{"jarvis_commands": ["new tab"]}"#,
+            "jarvis_commands must be an object",
+        ),
+        (
+            r#"{"jarvis_commands": {"close_window": ["close window"]}}"#,
+            "jarvis_commands has an unknown name",
+        ),
+        (
+            r#"{"jarvis_commands": {"new_tab": "new tab"}}"#,
+            "jarvis_commands.new_tab must be a list of strings",
+        ),
+        (
+            r#"{"jarvis_keys": {"f4": ["f four"]}}"#,
+            "jarvis_keys has an unknown name",
+        ),
+        (
+            r#"{"jarvis_keys": {"enter": [true]}}"#,
+            "jarvis_keys.enter must be a list of strings",
+        ),
+        (
+            r#"{"jarvis_unmatched": "drop"}"#,
+            "jarvis_unmatched must be",
+        ),
+        (r#"{"jarvis_unmatched": true}"#, "jarvis_unmatched must be"),
+        (
+            r#"{"jarvis_arm_seconds": "4"}"#,
+            "jarvis_arm_seconds must be a whole number from 0 to 60",
+        ),
+        (
+            r#"{"jarvis_arm_seconds": 2.5}"#,
+            "jarvis_arm_seconds must be a whole number",
+        ),
+        (
+            r#"{"jarvis_arm_seconds": 61}"#,
+            "jarvis_arm_seconds must be a whole number",
+        ),
+        (
+            r#"{"jarvis_swallow_max_words": -1}"#,
+            "jarvis_swallow_max_words must be a whole number",
+        ),
+        (
+            r#"{"jarvis_confirm_timeout_ms": 60001}"#,
+            "jarvis_confirm_timeout_ms must be",
+        ),
+        (
+            r#"{"jarvis_scroll_notches": 5}"#,
+            "jarvis_scroll_notches must be an object",
+        ),
+        (
+            r#"{"jarvis_scroll_notches": {"lot": 0}}"#,
+            "jarvis_scroll_notches.lot must be a whole number from 1 to 100",
+        ),
+        (
+            r#"{"jarvis_scroll_notches": {"lot": 101}}"#,
+            "jarvis_scroll_notches.lot must be",
+        ),
+        (
+            r#"{"jarvis_rate_limit": {"per_minute": "30"}}"#,
+            "jarvis_rate_limit.per_minute must be",
+        ),
+    ] {
+        let e = json_err(s);
+        assert!(e.contains(want), "{s}: {e}");
+    }
+    // The message names the problem, never the file's values.
+    let e = json_err(r#"{"jarvis_commands": {"secret_name": ["secret phrase"]}}"#);
+    assert!(!e.contains("secret"), "{e}");
+}
+
+// Decide-and-document (c): one phrase for two different commands (or keys) is
+// an error, so the whole file falls back to the defaults. Repeating a phrase
+// within one command is harmless.
+#[test]
+fn file_duplicate_phrases() {
+    for s in [
+        r#"{"jarvis_commands": {"new_tab": ["new tab"], "close_tab": ["new tab"]}}"#,
+        r#"{"jarvis_commands": {"new_tab": ["New Tab!"], "close_tab": ["new tab"]}}"#,
+        r#"{"jarvis_commands": {"stop": ["stop", "halt"], "close_tab": ["halt."]}}"#,
+        r#"{"jarvis_keys": {"enter": ["go"], "space": ["go"]}}"#,
+    ] {
+        let e = json_err(s);
+        assert!(
+            e.contains("same phrase under two different names"),
+            "{s}: {e}"
+        );
+        assert!(
+            !e.contains("tab") && !e.contains("halt") && !e.contains("go\""),
+            "{e}"
+        );
+    }
+    let c = json(r#"{"jarvis_commands": {"new_tab": ["new tab", "New tab."]}}"#);
+    check(&c, false, &[("Jarvis new tab", Command(Action::NewTab))]);
+    // The defaults have no duplicates.
+    assert!(Config::from_json("{}").is_ok());
+}
+
+// Decide-and-document (d): empty and punctuation-only phrases are ignored,
+// with no error, and never match.
+#[test]
+fn file_empty_phrases_are_ignored() {
+    let c = json(
+        r#"{
+        "jarvis_wake_phrases": ["", "...", "jarvis"],
+        "jarvis_name_aliases": ["", "?"],
+        "jarvis_polite_words": ["", "please"],
+        "jarvis_press_words": ["", "press"],
+        "jarvis_commands": {"new_tab": ["", "!!", "new tab"], "close_tab": ["", "--"]},
+        "jarvis_keys": {"enter": ["", "enter"], "space": [""]}
+    }"#,
+    );
+    check(
+        &c,
+        false,
+        &[
+            ("Jarvis new tab", Command(Action::NewTab)),
+            ("Jarvis press enter", press(KeyId::Enter)),
+            ("Jarvis press", Unmatched),
+            ("Jarvis", WakeOnly),
+            ("new tab", NotCommand),
+            ("", NotCommand),
+            ("...", NotCommand),
+        ],
+    );
+    check(&c, true, &[("", NotCommand), ("press", Unmatched)]);
 }

@@ -13,7 +13,7 @@ defaults apply.
 
 Handy checks the file's modification time and size before each utterance and reads it again only when they
 change, so edits apply to the next thing you say, with no restart. The file is only used while voice rules
-(`voice_rules_enabled`) or session mode are on.
+(`voice_rules_enabled`), session mode or Jarvis commands are on.
 
 ## Complete example (these are the defaults)
 
@@ -43,7 +43,38 @@ like having no file at all.
   "send_final_aliases": ["send", "sent"],
   "send_exact_aliases": ["send", "sent", "sending"],
   "stop_phrases": ["stop listening"],
-  "replacements": []
+  "replacements": [],
+  "jarvis_wake_phrases": ["jarvis", "hey jarvis", "hi jarvis", "okay jarvis", "ok jarvis", "yo jarvis",
+                          "what's up jarvis", "whats up jarvis"],
+  "jarvis_name_aliases": [],
+  "jarvis_polite_words": ["please"],
+  "jarvis_arm_seconds": 4,
+  "jarvis_unmatched": "swallow",
+  "jarvis_swallow_max_words": 4,
+  "jarvis_commands": {
+    "scroll_down": ["scroll down"],
+    "scroll_down_little": ["scroll down a little", "scroll down a bit"],
+    "scroll_down_lot": ["scroll down a lot"],
+    "scroll_up": ["scroll up"],
+    "scroll_up_little": ["scroll up a little", "scroll up a bit"],
+    "scroll_up_lot": ["scroll up a lot"],
+    "new_tab": ["new tab", "open a new tab", "open new tab"],
+    "close_tab": ["close tab", "close this tab", "close the tab"],
+    "switch_window": ["switch window", "switch windows", "other window"],
+    "stop": ["stop", "cancel"]
+  },
+  "jarvis_press_words": ["press", "hit"],
+  "jarvis_keys": {
+    "enter": ["enter", "return"], "escape": ["escape", "esc"], "tab": ["tab"], "space": ["space"],
+    "backspace": ["backspace"], "delete": ["delete"], "up": ["up", "up arrow", "arrow up"],
+    "down": ["down", "down arrow", "arrow down"], "left": ["left", "left arrow", "arrow left"],
+    "right": ["right", "right arrow", "arrow right"], "home": ["home"], "end": ["end"],
+    "page_up": ["page up"], "page_down": ["page down"]
+  },
+  "jarvis_scroll_notches": {"little": 2, "normal": 5, "lot": 15},
+  "jarvis_rate_limit": {"per_minute": 30, "same_action_per_10s": 6, "scroll_per_10s": 10},
+  "jarvis_confirm_timeout_ms": 5000,
+  "jarvis_confirm_words": ["yes", "confirm", "do it"]
 }
 ```
 
@@ -91,6 +122,70 @@ a pause, then pastes nothing and presses Enter. Add only words you rarely say on
 The second entry shows that replacements run before the commands: "Thanks. Stop listing." then ends the
 session. A replacement changes only what is pasted; Handy's history keeps the raw transcript.
 
+## Jarvis voice commands
+
+An utterance that starts with a wake phrase and is followed by one known command controls the computer instead
+of being pasted: "Jarvis, scroll down", "Hey Jarvis, new tab", "Jarvis press enter please". The `jarvis_*` keys
+set the words. They change nothing unless Handy's own Jarvis setting (`jarvis_enabled`, off by default) is on:
+the file can change the phrases, but it can never turn commands on.
+
+How an utterance is read:
+
+- Case and punctuation do not matter, and a curly apostrophe counts as a straight one: "Hey, Jarvis. Scroll
+  down!" is `hey jarvis scroll down`. Words must match exactly; there is no fuzzy matching.
+- A command is the **whole** utterance. "I told Jarvis about the trip" and "Sounds good. Jarvis new tab." are
+  pasted as text.
+- One trailing `jarvis_polite_words` entry is dropped ("Jarvis, new tab, please").
+- A wake phrase alone ("Jarvis.") pastes nothing and arms the next utterance for `jarvis_arm_seconds`: that one
+  is then a command without the wake phrase ("Jarvis." ... "Scroll down.").
+- A wake phrase followed by words that match no command: with `"jarvis_unmatched": "swallow"`, up to
+  `jarvis_swallow_max_words` words paste nothing (with an error beep), and longer ones are pasted as normal
+  text ("Jarvis is my favourite character in films"). With `"paste"`, they are always pasted.
+- In a hands-free session, a trailing "stop listening" still ends the session: "Jarvis scroll down. Stop
+  listening." scrolls, then stops. "Jarvis, stop listening" ends the session; it pastes nothing and does not
+  arm.
+- "Jarvis stop" or "Jarvis cancel" releases any held keys and cancels a pending confirmation. It does not end
+  the session.
+
+<!-- prettier-ignore -->
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `jarvis_wake_phrases` | list of strings | Phrases that start a command. In them, the word `jarvis` also matches every `jarvis_name_aliases` entry. The longest one that fits wins. |
+| `jarvis_name_aliases` | list of strings | Other spellings of "jarvis" your recognizer produces, such as "jervis". Empty by default; add one only if it is not a word or name you dictate. |
+| `jarvis_polite_words` | list of strings | Words dropped once from the end of a command. |
+| `jarvis_arm_seconds` | whole number, 0 to 60 | How long a wake phrase alone arms the next utterance. |
+| `jarvis_unmatched` | `"swallow"` or `"paste"` | What happens to a wake phrase followed by words that match no command (above). |
+| `jarvis_swallow_max_words` | whole number, 0 to 20 | The most unmatched words that are swallowed; longer remainders are pasted as text. |
+| `jarvis_commands` | object of phrase lists | The command table. The names are fixed: `scroll_down`, `scroll_down_little`, `scroll_down_lot`, `scroll_up`, `scroll_up_little`, `scroll_up_lot`, `new_tab`, `close_tab`, `switch_window`, `stop`. The object replaces the whole table: a command you leave out is turned off. |
+| `jarvis_press_words` | list of strings | Words that start "press &lt;key&gt;". |
+| `jarvis_keys` | object of phrase lists | Spoken key names. The names are fixed: `enter`, `escape`, `tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `page_up`, `page_down`. Like `jarvis_commands`, it replaces the whole table. |
+| `jarvis_scroll_notches` | object of whole numbers, 1 to 100 | Mouse-wheel notches for `little`, `normal` and `lot`. A name you leave out keeps its default. |
+| `jarvis_rate_limit` | object of whole numbers, 1 to 1000 | At most `per_minute` commands a minute, `same_action_per_10s` of the same command in 10 seconds, and `scroll_per_10s` scrolls (all six scroll commands together) in 10 seconds. A name you leave out keeps its default. |
+| `jarvis_confirm_timeout_ms`, `jarvis_confirm_words` | whole number, 0 to 60000; list of strings | For confirmed actions, planned for a later version; not used yet. |
+
+### Jarvis examples
+
+Add a spelling of "jarvis" that your recognizer produces, and an extra phrase for a new tab. Because
+`jarvis_commands` replaces the whole table, this file turns off every command except new tab and stop:
+
+```json
+{
+  "jarvis_name_aliases": ["jervis"],
+  "jarvis_commands": {
+    "new_tab": ["new tab", "fresh tab"],
+    "stop": ["stop", "cancel"]
+  }
+}
+```
+
+Turn off the swallowing, so that anything that is not a command is pasted:
+
+```json
+{
+  "jarvis_unmatched": "paste"
+}
+```
+
 ## Tuning checklist
 
 1. Run `python voice\scripts\history_peek.py --last 300` from the root of this repository. It reads a
@@ -114,7 +209,9 @@ session. A replacement changes only what is pasted; Handy's history keeps the ra
 
 If the file is not valid JSON, or a key has the wrong type (for example `"send_relaxed": "yes"`), Handy logs
 one warning with the error (and its line and column, never the file's contents) and uses the defaults until
-the file changes.
+the file changes. The same happens for a Jarvis command or key name that does not exist, a number out of range,
+or one phrase listed for two different commands (or two different keys). Empty phrases, or phrases that are
+only punctuation, are ignored.
 
 ## Restoring the defaults
 

@@ -212,7 +212,8 @@ impl Config {
     /// Reads a rules file: a flat JSON object with any of the keys
     /// `send_exact_aliases`, `send_final_aliases`, `send_phrases`,
     /// `send_blocked_prev`, `stop_phrases` (lists of strings), `send_relaxed`
-    /// (bool) and `replacements` (a list of `{"from": ..., "to": ...}`).
+    /// (bool), `replacements` (a list of `{"from": ..., "to": ...}`) and the
+    /// `jarvis_*` keys (see `docs/RULES-FILE.md`).
     /// Missing keys keep their defaults and unknown keys are ignored. Invalid
     /// JSON or a key of the wrong type is an error; the message names the
     /// problem (and a line and column), never the file's values.
@@ -242,6 +243,7 @@ impl Config {
         if let Some(v) = obj.get("replacements") {
             cfg.replacements = replacement_list(v)?;
         }
+        jarvis::read_rules_file(obj, &mut cfg)?;
         Ok(cfg)
     }
 }
