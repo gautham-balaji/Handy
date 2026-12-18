@@ -37,6 +37,17 @@
 //!
 //! Session mode pastes one utterance after another; `utterance_separator`
 //! says what goes between them.
+//!
+//! Jarvis voice commands ("Jarvis, scroll down") are recognized by a separate
+//! function, `parse_command`, which the caller asks before `process()`; see
+//! the `jarvis` module.
+
+mod jarvis;
+
+pub use jarvis::{
+    parse_command, Action, CommandId, CommandOutput, CommandParse, KeyId, RateLimit,
+    ScrollNotches, UnmatchedPolicy,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -121,6 +132,32 @@ pub struct Config {
     /// Whole-phrase corrections applied before any command is looked for, in
     /// order. Only with `enable_formatting`.
     pub replacements: Vec<Replacement>,
+    /// Phrases that start a Jarvis command. In them the word "jarvis" also
+    /// matches `jarvis_name_aliases`.
+    pub jarvis_wake_phrases: Vec<String>,
+    /// Other spellings of "jarvis" the recognizer produces. Empty by default.
+    pub jarvis_name_aliases: Vec<String>,
+    /// Words dropped once from the end of a command ("please").
+    pub jarvis_polite_words: Vec<String>,
+    /// How long a wake phrase alone arms the next utterance (used by the app).
+    pub jarvis_arm_seconds: u32,
+    pub jarvis_unmatched: UnmatchedPolicy,
+    /// The most words after a wake phrase that are swallowed when they match
+    /// no command; longer remainders are normal dictation.
+    pub jarvis_swallow_max_words: u32,
+    /// The command table. A command missing from it is not available.
+    pub jarvis_commands: Vec<(CommandId, Vec<String>)>,
+    /// Words that start "press <key>".
+    pub jarvis_press_words: Vec<String>,
+    /// Spoken names of the keys "press <key>" may send.
+    pub jarvis_keys: Vec<(KeyId, Vec<String>)>,
+    pub jarvis_scroll_notches: ScrollNotches,
+    /// Command limits (used by the app).
+    pub jarvis_rate_limit: RateLimit,
+    /// How long a confirmation waits for its reply (used by the app, v1.2).
+    pub jarvis_confirm_timeout_ms: u32,
+    /// Replies that confirm a pending action (used by the app, v1.2).
+    pub jarvis_confirm_words: Vec<String>,
 }
 
 /// A whole-phrase text correction: every `from` (ASCII case-insensitive, not
@@ -146,6 +183,27 @@ impl Default for Config {
             enable_control: false,
             stop_listening: vec!["stop listening".into()],
             replacements: Vec::new(),
+            jarvis_wake_phrases: jarvis::default_wake_phrases(),
+            jarvis_name_aliases: Vec::new(),
+            jarvis_polite_words: strings(&["please"]),
+            jarvis_arm_seconds: 4,
+            jarvis_unmatched: UnmatchedPolicy::Swallow,
+            jarvis_swallow_max_words: 4,
+            jarvis_commands: jarvis::default_commands(),
+            jarvis_press_words: strings(&["press", "hit"]),
+            jarvis_keys: jarvis::default_keys(),
+            jarvis_scroll_notches: ScrollNotches {
+                little: 2,
+                normal: 5,
+                lot: 15,
+            },
+            jarvis_rate_limit: RateLimit {
+                per_minute: 30,
+                same_action_per_10s: 6,
+                scroll_per_10s: 10,
+            },
+            jarvis_confirm_timeout_ms: 5000,
+            jarvis_confirm_words: strings(&["yes", "confirm", "do it"]),
         }
     }
 }
