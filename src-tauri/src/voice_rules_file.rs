@@ -140,7 +140,7 @@ mod tests {
             Some("send_candidate_rejected reason=prev_blocked".to_string())
         );
         assert_eq!(
-            line("Meet my secret at seven."),
+            line("My secret keeps sending."),
             Some("send_candidate_rejected reason=not_alone".to_string())
         );
         assert_eq!(line("Sounds good send"), None);
