@@ -97,8 +97,8 @@ hf-hub = { git = "https://github.com/cjpais/hf-hub", branch = "cancellable-downl
   "tokio",
 ] }
 # handy-voice: spoken formatting and "send" rules (off unless
-# `voice_rules_enabled` is set). Lives outside this checkout.
-voice-rules = { path = "../../rules-engine" }
+# `voice_rules_enabled` is set). Lives in voice/rules-engine.
+voice-rules = { path = "../voice/rules-engine" }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"

@@ -1,0 +1,23 @@
+[package]
+name = "voice-rules"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic spoken-formatting and send-command rules for dictation transcripts"
+license = "MIT"
+
+[dependencies]
+# Only for Config::from_json (the rules file); no derive macros.
+serde_json = "1"
+
+[lib]
+name = "voice_rules"
+path = "src/lib.rs"
+
+[[bin]]
+name = "voice-rules"
+path = "src/bin/voice-rules.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
