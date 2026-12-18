@@ -113,6 +113,7 @@ fn apply_voice_rules(config: Option<&voice_rules::Config>, text: String) -> (Str
         return (text, false);
     }
     let out = voice_rules::process(&text, config);
+    voice_rules_file::log_send_miss(&out);
     // `changed` is false when no rule fired; `text` is then the input as given.
     if out.changed {
         // Lengths only: no transcript content in the log.

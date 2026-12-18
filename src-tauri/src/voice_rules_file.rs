@@ -7,7 +7,7 @@
 //! warning (the error, never the file's contents) and uses the defaults until
 //! the file changes.
 
-use log::warn;
+use log::{debug, warn};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,20 @@ pub(crate) fn config(app: &AppHandle) -> Arc<Config> {
     match crate::portable::app_data_dir(app) {
         Ok(dir) => CACHE.get(&dir.join(FILE_NAME)),
         Err(_) => Arc::new(Config::default()),
+    }
+}
+
+/// The diagnostics line for an utterance whose "send"-like ending did not
+/// send: a reason code only, never transcript text.
+fn send_miss_line(out: &voice_rules::Output) -> Option<String> {
+    out.send_miss
+        .map(|miss| format!("send_candidate_rejected reason={}", miss.code()))
+}
+
+/// Logs `send_miss_line` at debug level, if there is one.
+pub(crate) fn log_send_miss(out: &voice_rules::Output) {
+    if let Some(line) = send_miss_line(out) {
+        debug!("{line}");
     }
 }
 
@@ -111,6 +125,25 @@ mod tests {
             .unwrap()
             .set_modified(modified)
             .unwrap();
+    }
+
+    #[test]
+    fn send_miss_line_has_a_reason_code_and_no_text() {
+        let line = |text: &str| send_miss_line(&voice_rules::process(text, &Config::default()));
+        assert_eq!(
+            line("I need to send my secret."),
+            None,
+            "the last word is not send-like"
+        );
+        assert_eq!(
+            line("Tell my secret to send."),
+            Some("send_candidate_rejected reason=prev_blocked".to_string())
+        );
+        assert_eq!(
+            line("Meet my secret at seven."),
+            Some("send_candidate_rejected reason=not_alone".to_string())
+        );
+        assert_eq!(line("Sounds good send"), None);
     }
 
     #[test]

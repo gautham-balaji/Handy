@@ -196,6 +196,7 @@ pub(crate) fn apply_rules(
         ..base.clone()
     };
     let out = voice_rules::process(&text, &config);
+    crate::voice_rules_file::log_send_miss(&out);
     if out.changed {
         // Lengths only: no transcript content in the log.
         debug!(
