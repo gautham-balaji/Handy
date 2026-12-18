@@ -580,6 +580,12 @@ pub struct AppSettings {
     /// that pastes each utterance as it ends, instead of a single recording.
     #[serde(default)]
     pub session_mode_enabled: bool,
+    // handy-voice, backend-only: run spoken "Jarvis" commands (scroll, new
+    // tab, press a key) instead of pasting them. The rules file can change
+    // the phrases but never turn this on. A plain comment, not a doc comment,
+    // so the generated bindings gain only the field.
+    #[serde(default)]
+    pub jarvis_enabled: bool,
     /// handy-voice session: silence after speech that ends an utterance, VAD
     /// hangover included.
     #[serde(default = "default_session_silence_ms")]
@@ -1122,6 +1128,7 @@ pub fn get_default_settings() -> AppSettings {
         overlay_style: default_overlay_style(),
         voice_rules_enabled: false,
         session_mode_enabled: false,
+        jarvis_enabled: false,
         session_silence_ms: default_session_silence_ms(),
         session_min_speech_ms: default_session_min_speech_ms(),
         session_max_utterance_s: default_session_max_utterance_s(),
@@ -1618,6 +1625,26 @@ mod tests {
         let on: AppSettings =
             serde_json::from_value(serde_json::json!({ "voice_rules_enabled": true })).unwrap();
         assert!(on.voice_rules_enabled);
+    }
+
+    #[test]
+    fn jarvis_is_off_by_default_and_stored_flag_is_read() {
+        assert!(!get_default_settings().jarvis_enabled);
+        // A store from before Jarvis has no such key.
+        let old: AppSettings = serde_json::from_value(serde_json::json!({
+            "voice_rules_enabled": true,
+            "session_mode_enabled": true,
+        }))
+        .unwrap();
+        assert!(!old.jarvis_enabled);
+        let on: AppSettings =
+            serde_json::from_value(serde_json::json!({ "jarvis_enabled": true })).unwrap();
+        assert!(on.jarvis_enabled);
+        // Round trip: the flag is written and read back.
+        let written = serde_json::to_value(&on).unwrap();
+        assert_eq!(written["jarvis_enabled"], serde_json::json!(true));
+        let back: AppSettings = serde_json::from_value(written).unwrap();
+        assert!(back.jarvis_enabled);
     }
 
     fn assert_session_defaults(settings: &AppSettings) {

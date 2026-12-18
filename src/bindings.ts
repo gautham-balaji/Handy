@@ -1187,6 +1187,7 @@ voice_rules_enabled?: boolean;
  * that pastes each utterance as it ends, instead of a single recording.
  */
 session_mode_enabled?: boolean; 
+jarvis_enabled?: boolean; 
 /**
  * handy-voice session: silence after speech that ends an utterance, VAD
  * hangover included.
