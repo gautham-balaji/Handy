@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
+use voice_rules::Action;
 
 /// How a dictation ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -292,7 +293,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                 // and is never pasted. With `jarvis_enabled` off this is
                 // `None` and nothing below changes.
                 let jarvis = jarvis_exec::command_in(
-                    voice_session.is_none() && get_settings(&ah).jarvis_enabled,
+                    get_settings(&ah).jarvis_enabled,
                     &transcription,
                     || voice_rules_file::config(&ah),
                     voice_session.is_some(),
@@ -318,6 +319,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                         JarvisFinish {
                             app: ah,
                             rm,
+                            session: voice_session,
                             cancel_generation,
                             input_silent,
                             sample_count,
@@ -537,6 +539,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                                     }),
                                     notice: raised,
                                     control,
+                                    ..SessionReport::default()
                                 });
                             }
                         })
@@ -598,6 +601,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
 struct JarvisFinish {
     app: AppHandle,
     rm: Arc<AudioRecordingManager>,
+    session: Option<SessionDelivery>,
     cancel_generation: u64,
     input_silent: bool,
     sample_count: usize,
@@ -611,33 +615,49 @@ fn deliver_jarvis(command: JarvisCommand, f: JarvisFinish) {
     let JarvisFinish {
         app,
         rm,
+        session: voice_session,
         cancel_generation,
         input_silent,
         sample_count,
         stop_time,
     } = f;
+    let control = command.control;
     let action = match command.step {
         JarvisStep::Run(action) => action,
-        JarvisStep::Arm => {
-            jarvis_exec::arm_next_recording(command.arm_seconds);
-            jarvis_exec::system_beep(Beep::Armed);
-            debug!("jarvis armed");
-            finish_without_text(&app, input_silent, sample_count, stop_time);
-            return;
-        }
-        JarvisStep::Swallow => {
-            jarvis_exec::system_beep(Beep::Error);
-            debug!("jarvis unmatched result=swallowed");
-            finish_without_text(&app, input_silent, sample_count, stop_time);
-            return;
-        }
-        JarvisStep::Nothing => {
-            finish_without_text(&app, input_silent, sample_count, stop_time);
+        step => {
+            let mut armed = None;
+            match step {
+                JarvisStep::Arm => {
+                    // A session arms from this utterance's speech times (its
+                    // worker); a single recording arms the next one from now.
+                    if voice_session.is_none() {
+                        jarvis_exec::arm_next_recording(command.arm_seconds);
+                    }
+                    armed = Some(command.arm_seconds);
+                    jarvis_exec::system_beep(Beep::Armed);
+                    debug!("jarvis armed");
+                }
+                JarvisStep::Swallow => {
+                    jarvis_exec::system_beep(Beep::Error);
+                    debug!("jarvis unmatched result=swallowed");
+                }
+                JarvisStep::Run(_) | JarvisStep::Nothing => {}
+            }
+            match &voice_session {
+                // The session keeps listening (or ends on `control`).
+                Some(s) => s.send(SessionReport {
+                    control,
+                    armed,
+                    ..SessionReport::default()
+                }),
+                None => finish_without_text(&app, input_silent, sample_count, stop_time),
+            }
             return;
         }
     };
     let session = RECORDING_SESSION.load(Ordering::SeqCst);
     let ah = app.clone();
+    let in_session = voice_session.is_some();
     // Off the async runtime, like a paste: the input hops to the main thread.
     let spawned = std::thread::Builder::new()
         .name("jarvis".into())
@@ -649,25 +669,60 @@ fn deliver_jarvis(command: JarvisCommand, f: JarvisFinish) {
                 return;
             }
             let owns_ui = || RECORDING_SESSION.load(Ordering::SeqCst) == session;
-            let (outcome, notice) = command_outcome(&jarvis_exec::run(&ah, action));
+            // A session's focus guard, decided now, just before acting.
+            let window_now = voice_session
+                .as_ref()
+                .and_then(|_| utils::foreground_window_id());
+            let focus_blocked = voice_session
+                .as_ref()
+                .is_some_and(|s| !s.command_allowed(action, window_now));
+            let (outcome, notice) = if focus_blocked {
+                debug!("jarvis blocked reason=focus_changed");
+                jarvis_exec::system_beep(Beep::Error);
+                (
+                    TranscriptionOutcome::Failed,
+                    Some(
+                        Notice::new(NoticeCode::PasteFailed, NoticeSource::Dictation)
+                            .with_detail(FOCUS_CHANGED.to_string()),
+                    ),
+                )
+            } else {
+                command_outcome(&jarvis_exec::run(&ah, action))
+            };
+            let raised = notice.is_some();
             match (owns_ui(), notice) {
                 (true, Some(notice)) => notices::raise(&ah, notice),
                 (true, None) => {
                     notices::clear(&ah, NoticeSource::Dictation);
-                    utils::hide_recording_overlay(&ah);
+                    // A session keeps its overlay up between utterances.
+                    if voice_session.is_none() {
+                        utils::hide_recording_overlay(&ah);
+                    }
                 }
                 (false, Some(notice)) => notices::raise_without_overlay(&ah, notice),
                 (false, None) => {}
             }
-            if owns_ui() {
+            if owns_ui() && voice_session.is_none() {
                 set_tray_state(&ah, TrayIconState::Idle);
             }
             emit_transcription_complete(&ah, outcome, sample_count, stop_time);
+            if let Some(s) = &voice_session {
+                s.send(SessionReport {
+                    notice: raised,
+                    control,
+                    action: true,
+                    stop: action == Action::Stop,
+                    ..SessionReport::default()
+                });
+            }
         });
     if let Err(e) = spawned {
         error!("Failed to start the Jarvis thread: {:?}", e);
-        utils::hide_recording_overlay(&app);
-        set_tray_state(&app, TrayIconState::Idle);
+        // A session's worker sees the report channel close and goes on.
+        if !in_session {
+            utils::hide_recording_overlay(&app);
+            set_tray_state(&app, TrayIconState::Idle);
+        }
         emit_transcription_complete(&app, TranscriptionOutcome::Failed, sample_count, stop_time);
     }
 }
@@ -1575,6 +1630,31 @@ mod tests {
         // Armed but long: still dictation; armed and a few odd words: swallowed.
         assert_eq!(step("this is a normal sentence", true), None);
         assert_eq!(step("thanks", true), Some(JarvisStep::Swallow));
+    }
+
+    #[test]
+    fn session_jarvis_branches() {
+        use voice_rules::Control;
+        let session = |text: &str| command_in(true, text, defaults, true, false).unwrap();
+        // A trailing "stop listening" after a command still ends the session.
+        let c = session("Jarvis scroll down. Stop listening.");
+        assert_eq!(c.step, JarvisStep::Run(Action::Scroll { notches: 5 }));
+        assert_eq!(c.control, Some(Control::StopListening));
+        // "Jarvis, stop listening": ends the session, no arm, nothing pasted.
+        let c = session("Jarvis stop listening");
+        assert_eq!(
+            (c.step, c.control),
+            (JarvisStep::Nothing, Some(Control::StopListening))
+        );
+        // "Jarvis stop" is a command; it does not end the session.
+        let c = session("Jarvis stop");
+        assert_eq!((c.step, c.control), (JarvisStep::Run(Action::Stop), None));
+        assert_eq!(session("Jarvis cancel").step, JarvisStep::Run(Action::Stop));
+        // Plain dictation, with its stop phrase, stays on the existing path.
+        assert_eq!(
+            command_in(true, "Sounds good. Stop listening.", defaults, true, false),
+            None
+        );
     }
 
     #[test]

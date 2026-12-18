@@ -16,6 +16,7 @@ use crate::audio_feedback::{play_session_sound, SoundType};
 use crate::audio_toolkit::audio::{OnsetProbe, Segment};
 use crate::audio_toolkit::segmenter::SegmenterConfig;
 use crate::audio_toolkit::VadPolicy;
+use crate::jarvis_exec::{self, ArmDeadline};
 use crate::managers::audio::{
     pad_short_recording, recording_notice_code, AudioRecordingManager, SessionCapture,
 };
@@ -34,7 +35,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
-use voice_rules::Control;
+use voice_rules::{Action, Control};
 
 /// Detail of the notice raised when the focus guard holds an utterance back.
 pub(crate) const FOCUS_CHANGED: &str = "The focused window changed after you started speaking, \
@@ -77,6 +78,19 @@ fn focus_allows_paste(guard: bool, at_onset: Option<u64>, now: Option<u64>) -> b
         return true;
     }
     matches!((at_onset, now), (Some(onset), Some(now)) if onset == now)
+}
+
+/// Jarvis decision 6: keys and tab shortcuts follow the focus guard like a
+/// paste, since they act on the focused window. Scrolling goes to the window
+/// under the mouse and switching windows is meant to change focus, so those
+/// (and "Jarvis stop") always run.
+fn command_allowed(action: Action, guard: bool, at_onset: Option<u64>, now: Option<u64>) -> bool {
+    match action {
+        Action::Scroll { .. } | Action::SwitchWindow | Action::Stop => true,
+        Action::Press(_) | Action::NewTab | Action::CloseTab => {
+            focus_allows_paste(guard, at_onset, now)
+        }
+    }
 }
 
 /// The optional safety timeout (owner decision 3): end the session after
@@ -175,6 +189,15 @@ pub(crate) struct SessionReport {
     pub(crate) notice: bool,
     /// The utterance ended with a session control ("stop listening").
     pub(crate) control: Option<Control>,
+    /// Jarvis: the utterance was a command that went to the executor, so the
+    /// spacing memory no longer matches the window (design note 2.2).
+    pub(crate) action: bool,
+    /// Jarvis: a wake phrase alone; arm the next utterance for this many
+    /// seconds from this one's speech end.
+    pub(crate) armed: Option<u32>,
+    /// Jarvis: "Jarvis stop" / "Jarvis cancel": drop the arm and any pending
+    /// confirmation. The session keeps listening.
+    pub(crate) stop: bool,
 }
 
 /// The voice rules for one session utterance, from `base` (the rules file
@@ -231,6 +254,11 @@ impl SessionDelivery {
         }
     }
 
+    /// Whether a Jarvis `action` may run now (decision 6).
+    pub(crate) fn command_allowed(&self, action: Action, window_now: Option<u64>) -> bool {
+        command_allowed(action, self.focus_guard, self.onset_window, window_now)
+    }
+
     pub(crate) fn send(&self, report: SessionReport) {
         let _ = self.report.send(report);
     }
@@ -242,6 +270,12 @@ struct WorkerState {
     last: Option<LastPaste>,
     /// "Stop listening" was heard: whatever was said after it is dropped.
     stopped: bool,
+    /// Jarvis: a wake phrase alone armed the next utterance (decision 1).
+    arm: ArmDeadline,
+    /// Jarvis v1.2: a destructive action waiting for its confirmation. Never
+    /// set in v1; "Jarvis stop" clears it.
+    #[allow(dead_code)] // the v1.2 confirmation; only cleared in v1
+    pending_confirmation: Option<Action>,
 }
 
 /// What the worker does once an utterance is delivered.
@@ -271,6 +305,10 @@ impl WorkerState {
         if let Some(pasted) = &report.pasted {
             self.last = Some(after_paste(self.last.take(), pasted));
         }
+        if report.action {
+            // A command may have pressed keys or switched windows.
+            self.last = None;
+        }
         // The text before "stop listening" was pasted above; now end, once.
         let end_session = report.control == Some(Control::StopListening) && !self.stopped;
         self.stopped |= end_session;
@@ -278,6 +316,45 @@ impl WorkerState {
             notice_showing: report.notice,
             end_session,
         }
+    }
+}
+
+impl WorkerState {
+    /// Jarvis: whether the next utterance, whose speech began at
+    /// `speech_start`, is armed (design note 2.1: measured on speech times,
+    /// not on when the worker got to it). Uses the arm up. Never armed with
+    /// Jarvis off, and not without a start time.
+    fn take_arm(&mut self, jarvis_on: bool, speech_start: Option<Instant>) -> bool {
+        if !jarvis_on {
+            return false;
+        }
+        match speech_start {
+            Some(start) => self.arm.take(start),
+            None => {
+                self.arm.clear();
+                false
+            }
+        }
+    }
+
+    /// [`Self::on_report`], plus the Jarvis state: `speech_end` is when the
+    /// delivered utterance's speech ended, the start of an arm it asks for.
+    fn on_report_at(
+        &mut self,
+        report: Option<SessionReport>,
+        speech_end: Option<Instant>,
+    ) -> AfterDelivery {
+        if let Some(report) = &report {
+            if report.stop {
+                self.arm.clear();
+                self.pending_confirmation = None;
+            }
+            if let Some(seconds) = report.armed {
+                self.arm
+                    .arm(speech_end.unwrap_or_else(Instant::now), seconds);
+            }
+        }
+        self.on_report(report)
     }
 }
 
@@ -499,6 +576,8 @@ fn run_worker(
         delivered += 1;
         shared.heard_speech();
         let settings = get_settings(&app);
+        let armed = state.take_arm(settings.jarvis_enabled, segment.speech_start);
+        let speech_end = segment.speech_end;
         set_tray_state(&app, TrayIconState::Transcribing);
         utils::show_transcribing_overlay(&app);
 
@@ -521,12 +600,12 @@ fn run_worker(
             input_silent: false,
             stop_time: Instant::now(),
             session: Some(delivery),
-            armed: false,
+            armed,
         };
         tauri::async_runtime::block_on(deliver_capture(pad_short_recording(segment.samples), ctx));
         // Blocks until the paste thread reports (or the delivery ended
         // without one), so pastes never overlap or reorder.
-        let after = state.on_report(reported.recv().ok());
+        let after = state.on_report_at(reported.recv().ok(), speech_end);
         shared
             .notice_showing
             .store(after.notice_showing, Ordering::SeqCst);
@@ -547,6 +626,10 @@ fn run_worker(
                 utils::show_recording_overlay(&app);
             }
         }
+    }
+    if get_settings(&app).jarvis_enabled {
+        // A session's Jarvis command counts end with it (section 5.5).
+        jarvis_exec::reset_rate_limit();
     }
     debug!("Session {id}: worker finished after {delivered} utterances");
 }
@@ -601,6 +684,8 @@ pub fn stop_if_live(app: &AppHandle) -> bool {
                     seq: u64::MAX,
                     samples,
                     onset,
+                    speech_start: None,
+                    speech_end: None,
                 });
             }
         }
@@ -927,6 +1012,183 @@ mod tests {
         }));
         assert!(after.end_session);
         assert_eq!(state.last, None);
+    }
+
+    // ---- Jarvis in session mode
+
+    #[test]
+    fn jarvis_focus_policy_per_action() {
+        use voice_rules::KeyId;
+        let focus_bound = [
+            Action::Press(KeyId::Enter),
+            Action::NewTab,
+            Action::CloseTab,
+        ];
+        let free = [
+            Action::Scroll { notches: 5 },
+            Action::SwitchWindow,
+            Action::Stop,
+        ];
+        for action in focus_bound {
+            assert!(command_allowed(action, true, A, A), "{action:?}");
+            assert!(!command_allowed(action, true, A, B), "{action:?}");
+            assert!(!command_allowed(action, true, None, A), "{action:?}");
+            assert!(
+                command_allowed(action, false, A, B),
+                "guard off: {action:?}"
+            );
+        }
+        for action in free {
+            assert!(command_allowed(action, true, A, B), "{action:?}");
+            assert!(command_allowed(action, true, None, None), "{action:?}");
+        }
+        let d = delivery(true, A, None);
+        assert!(!d.command_allowed(Action::NewTab, B));
+        assert!(d.command_allowed(Action::Scroll { notches: -5 }, B));
+    }
+
+    #[test]
+    fn jarvis_off_the_worker_never_arms() {
+        let t0 = Instant::now();
+        let mut state = WorkerState::default();
+        state.arm.arm(t0, 4);
+        assert!(!state.take_arm(false, Some(t0)), "Jarvis off");
+        // Untouched: the same arm still works once Jarvis is on.
+        assert!(state.take_arm(true, Some(t0)));
+        // A report without Jarvis fields does exactly what on_report does.
+        let mut plain = WorkerState::default();
+        let mut timed = WorkerState::default();
+        for report in [
+            SessionReport {
+                pasted: Some(pasted(A, "One.", false)),
+                ..SessionReport::default()
+            },
+            SessionReport {
+                control: STOP,
+                ..SessionReport::default()
+            },
+        ] {
+            let copy = SessionReport {
+                pasted: report.pasted.clone(),
+                notice: report.notice,
+                control: report.control,
+                ..SessionReport::default()
+            };
+            assert_eq!(
+                plain.on_report(Some(report)),
+                timed.on_report_at(Some(copy), Some(t0))
+            );
+            assert_eq!(plain.last, timed.last);
+            assert_eq!(plain.stopped, timed.stopped);
+        }
+        assert!(!timed.take_arm(true, Some(t0)), "nothing armed");
+    }
+
+    #[test]
+    fn jarvis_arm_is_measured_on_speech_times() {
+        let t0 = Instant::now();
+        let secs = |s: u64| t0 + Duration::from_secs(s);
+        let mut state = WorkerState::default();
+        // "Jarvis." ended at t0; the worker reports it whenever it likes.
+        let after = state.on_report_at(
+            Some(SessionReport {
+                armed: Some(4),
+                ..SessionReport::default()
+            }),
+            Some(t0),
+        );
+        assert!(!after.end_session);
+        // "Scroll down." began 3 s after "Jarvis." ended: armed, once.
+        assert!(state.take_arm(true, Some(secs(3))));
+        assert!(!state.take_arm(true, Some(secs(3))));
+        // Began 5 s after: not armed (pasted as text).
+        state.on_report_at(
+            Some(SessionReport {
+                armed: Some(4),
+                ..SessionReport::default()
+            }),
+            Some(t0),
+        );
+        assert!(!state.take_arm(true, Some(secs(5))));
+        // No start time (the words handed over at stop): not armed.
+        state.on_report_at(
+            Some(SessionReport {
+                armed: Some(4),
+                ..SessionReport::default()
+            }),
+            Some(t0),
+        );
+        assert!(!state.take_arm(true, None));
+        assert!(!state.take_arm(true, Some(t0)), "and the arm is gone");
+    }
+
+    #[test]
+    fn jarvis_stop_clears_the_arm_and_confirmation_but_keeps_listening() {
+        let t0 = Instant::now();
+        let mut state = WorkerState::default();
+        state.arm.arm(t0, 4);
+        state.pending_confirmation = Some(Action::NewTab);
+        let after = state.on_report_at(
+            Some(SessionReport {
+                action: true,
+                stop: true,
+                ..SessionReport::default()
+            }),
+            Some(t0),
+        );
+        assert!(!after.end_session, "Jarvis stop does not end the session");
+        assert!(state.accepts());
+        assert_eq!(state.pending_confirmation, None);
+        assert!(!state.take_arm(true, Some(t0)));
+    }
+
+    #[test]
+    fn jarvis_command_resets_spacing() {
+        let mut state = WorkerState::default();
+        state.on_report(Some(SessionReport {
+            pasted: Some(pasted(A, "One.", false)),
+            ..SessionReport::default()
+        }));
+        assert_eq!(state.last, last(A, "One."));
+        let after = state.on_report_at(
+            Some(SessionReport {
+                action: true,
+                ..SessionReport::default()
+            }),
+            None,
+        );
+        assert!(!after.end_session);
+        assert_eq!(
+            state.last, None,
+            "the next utterance starts without a space"
+        );
+    }
+
+    #[test]
+    fn jarvis_command_then_stop_listening_ends_the_session() {
+        let mut state = WorkerState::default();
+        let after = state.on_report_at(
+            Some(SessionReport {
+                action: true,
+                control: STOP,
+                ..SessionReport::default()
+            }),
+            None,
+        );
+        assert!(after.end_session);
+        assert!(!state.accepts());
+        // "Jarvis, stop listening": ends, and does not arm.
+        let t0 = Instant::now();
+        let mut state = WorkerState::default();
+        let after = state.on_report_at(
+            Some(SessionReport {
+                control: STOP,
+                ..SessionReport::default()
+            }),
+            Some(t0),
+        );
+        assert!(after.end_session);
+        assert!(!state.take_arm(true, Some(t0)));
     }
 
     #[test]

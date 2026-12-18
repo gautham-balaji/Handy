@@ -5,6 +5,7 @@ use crate::audio_toolkit::segmenter::SegmenterConfig;
 use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
 use handy_recorder::{AudioChunk, Sink};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Keeps frames whose first sample is non-zero, and records how the sink
 /// configured it.
@@ -207,6 +208,41 @@ fn frames_of(values: &[f32]) -> Vec<f32> {
     values.iter().flat_map(|&v| [v; FRAME]).collect()
 }
 
+/// A segment without its speech times, which tests compare separately.
+fn untimed(segment: Segment) -> Segment {
+    Segment {
+        speech_start: None,
+        speech_end: None,
+        ..segment
+    }
+}
+
+#[test]
+fn segments_carry_when_their_speech_began_and_ended() {
+    let (mut h, rx) = session(0);
+    let before = Instant::now();
+    feed(&mut h, 1.0, 2);
+    let after_first = Instant::now();
+    // The cut comes a pause after the speech; the end time does not.
+    std::thread::sleep(Duration::from_millis(20));
+    feed(&mut h, 0.0, 10);
+    feed(&mut h, 2.0, 2);
+    feed(&mut h, 0.0, 10);
+
+    let segments: Vec<Segment> = rx.try_iter().collect();
+    assert_eq!(segments.len(), 2);
+    let times = |s: &Segment| (s.speech_start.unwrap(), s.speech_end.unwrap());
+    let (start0, end0) = times(&segments[0]);
+    let (start1, end1) = times(&segments[1]);
+    assert!(before <= start0 && start0 <= end0);
+    assert!(
+        end0 <= after_first,
+        "the end is the last speech, not the cut"
+    );
+    assert!(end0 + Duration::from_millis(20) <= start1);
+    assert!(start1 <= end1);
+}
+
 #[test]
 fn segments_carry_every_emitted_sample_in_order() {
     let (mut h, rx) = session(0);
@@ -222,7 +258,7 @@ fn segments_carry_every_emitted_sample_in_order() {
     feed(&mut h, 7.0, 1);
     feed(&mut h, 8.0, 1); // still speaking at stop
 
-    let segments: Vec<Segment> = rx.try_iter().collect();
+    let segments: Vec<Segment> = rx.try_iter().map(untimed).collect();
     let remainder = h.sink.finish().samples;
     assert_eq!(
         segments,
@@ -231,11 +267,15 @@ fn segments_carry_every_emitted_sample_in_order() {
                 seq: 0,
                 samples: frames_of(&[1.0, 2.0, 3.0]),
                 onset: None,
+                speech_start: None,
+                speech_end: None,
             },
             Segment {
                 seq: 1,
                 samples: frames_of(&[4.0, 5.0, 6.0]),
                 onset: None,
+                speech_start: None,
+                speech_end: None,
             },
         ]
     );
@@ -257,13 +297,15 @@ fn a_blip_is_dropped_and_takes_no_sequence_number() {
     feed(&mut h, 2.0, 40);
     feed(&mut h, 0.0, 10);
 
-    let segments: Vec<Segment> = rx.try_iter().collect();
+    let segments: Vec<Segment> = rx.try_iter().map(untimed).collect();
     assert_eq!(
         segments,
         [Segment {
             seq: 0,
             samples: vec![2.0; 40 * FRAME],
             onset: None,
+            speech_start: None,
+            speech_end: None,
         }]
     );
     assert!(h.sink.finish().samples.is_empty());

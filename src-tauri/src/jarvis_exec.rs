@@ -323,7 +323,6 @@ impl RateLimiter {
     }
 
     /// Forgets every count, for the end of a session.
-    #[allow(dead_code)] // wired in the next commit (session mode)
     pub(crate) fn clear(&mut self) {
         self.recent.clear();
     }
@@ -356,7 +355,6 @@ impl ArmDeadline {
     }
 
     /// Drops the arm ("Jarvis stop", end of session).
-    #[allow(dead_code)] // wired in the next commit (session mode)
     pub(crate) fn clear(&mut self) {
         self.until = None;
     }
@@ -490,6 +488,14 @@ pub(crate) enum ActionOutcome {
 }
 
 static LIMITER: Mutex<RateLimiter> = Mutex::new(RateLimiter::new());
+
+/// Forgets the command counts, when a session ends (section 5.5).
+pub(crate) fn reset_rate_limit() {
+    LIMITER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
 
 /// The single-hotkey arm (section 2.1): set when a wake phrase alone is
 /// heard, used by the next recording that starts in time.

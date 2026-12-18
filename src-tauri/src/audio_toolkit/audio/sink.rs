@@ -1,4 +1,5 @@
 use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 use handy_recorder::{AudioChunk, Sink};
 
@@ -88,6 +89,12 @@ pub struct Segment {
     pub samples: Vec<f32>,
     /// What the [`OnsetProbe`] answered when this utterance's speech began.
     pub onset: Option<u64>,
+    /// When this utterance's first speech frame arrived. `None` when not
+    /// known (the words after the last pause, handed over at stop).
+    pub speech_start: Option<Instant>,
+    /// When its last speech frame arrived, before the pause that cut it
+    /// (not the cut itself, which comes a pause later).
+    pub speech_end: Option<Instant>,
 }
 
 /// handy-voice: asked once per utterance, when its first speech arrives. Its
@@ -103,6 +110,9 @@ struct Segmenting {
     probe: Option<OnsetProbe>,
     /// The probe's answer for the utterance being collected.
     onset: Option<u64>,
+    /// When the utterance being collected began and last had speech.
+    speech_start: Option<Instant>,
+    last_speech: Option<Instant>,
 }
 
 /// One recording's consumer of 16 kHz mono audio from handy-recorder. Runs on
@@ -187,6 +197,8 @@ impl CaptureSink {
             next_seq: 0,
             probe,
             onset: None,
+            speech_start: None,
+            last_speech: None,
         });
         self
     }
@@ -236,14 +248,21 @@ impl CaptureSink {
         };
         // `len` samples were just emitted onto an empty buffer: this
         // utterance's speech begins here.
-        if speech && self.samples.len() == len {
-            seg.onset = seg.probe.as_ref().and_then(|probe| probe());
+        if speech {
+            let now = Instant::now();
+            if self.samples.len() == len {
+                seg.onset = seg.probe.as_ref().and_then(|probe| probe());
+                seg.speech_start = Some(now);
+            }
+            seg.last_speech = Some(now);
         }
         let Some(cut) = seg.segmenter.push(speech, len) else {
             return;
         };
         let samples = std::mem::take(&mut self.samples);
         let onset = seg.onset.take();
+        let speech_start = seg.speech_start.take();
+        let speech_end = seg.last_speech.take();
         if !cut.keeps_audio() {
             log::debug!("Session: dropped a {}-sample blip", samples.len());
             return;
@@ -262,6 +281,8 @@ impl CaptureSink {
                 seq,
                 samples,
                 onset,
+                speech_start,
+                speech_end,
             })
             .is_err()
         {
