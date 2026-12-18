@@ -1,17 +1,20 @@
 <#
 .SYNOPSIS
-  Turns the handy-voice rules, or hands-free session mode, on or off in
-  Handy's settings file.
+  Turns the handy-voice rules, hands-free session mode, or Jarvis voice
+  commands on or off in Handy's settings file.
 
 .DESCRIPTION
   Sets settings.voice_rules_enabled (or, with -Session,
-  settings.session_mode_enabled) in %APPDATA%\com.pais.handy\settings_store.json.
+  settings.session_mode_enabled; with -Jarvis, settings.jarvis_enabled) in
+  %APPDATA%\com.pais.handy\settings_store.json.
   Handy must not be running (it would overwrite the file). Makes a timestamped
   backup first, keeps every other key, and writes UTF-8 without a BOM.
   Stock Handy never writes either key. If it is missing, -On adds it (Handy
   reads a missing key as false) and -Off changes nothing.
   Session mode only starts with Toggle activation; -Session -On warns (and
   changes nothing else) when activation is set to something else.
+  Jarvis commands send real keystrokes and mouse-wheel events; -Jarvis -On
+  prints a reminder to follow the manual test plan first.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -On
@@ -21,6 +24,10 @@
   powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Session -On
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Session -Off
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Jarvis -On
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Jarvis -Off
 #>
 [CmdletBinding()]
 param(
@@ -33,6 +40,9 @@ param(
     # Flip session_mode_enabled instead of voice_rules_enabled.
     [switch]$Session,
 
+    # Flip jarvis_enabled (Jarvis voice commands) instead of voice_rules_enabled.
+    [switch]$Jarvis,
+
     # Settings file to edit. Defaults to Handy's; override only for testing.
     [string]$SettingsPath = (Join-Path $env:APPDATA 'com.pais.handy\settings_store.json')
 )
@@ -40,8 +50,18 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+if ($Session -and $Jarvis) {
+    throw "Use -Session or -Jarvis, not both. Nothing changed."
+}
+
 $want = [bool]$On
-$key = if ($Session) { 'session_mode_enabled' } else { 'voice_rules_enabled' }
+$key = if ($Session) {
+    'session_mode_enabled'
+} elseif ($Jarvis) {
+    'jarvis_enabled'
+} else {
+    'voice_rules_enabled'
+}
 
 # 1. Handy rewrites this file while running, so refuse instead of racing it.
 $running = @(Get-Process -Name 'handy' -ErrorAction SilentlyContinue)
@@ -81,6 +101,10 @@ if ($Session -and $want) {
     if ($activation -ne 'toggle') {
         Write-Warning "Activation is $activation. Session mode starts only with Toggle: set it in Handy's settings, then use the hotkey."
     }
+}
+
+if ($Jarvis -and $want) {
+    Write-Warning "Jarvis commands send real keystrokes and mouse-wheel events. Test them as docs\JARVIS-TEST-PLAN.md says (a new Notepad window and a blank browser tab only). To turn them off, quit Handy and run this script with -Jarvis -Off."
 }
 
 $hasKey = $settings.PSObject.Properties.Name -contains $key
