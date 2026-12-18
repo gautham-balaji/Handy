@@ -143,6 +143,42 @@ pub fn foreground_window_is_elevated() -> bool {
     }
 }
 
+/// handy-voice: whether the window under the mouse pointer drops the
+/// mouse-wheel events Handy sends (Jarvis scrolls that window, not the focused
+/// one). Same test and fail-open rule as [`foreground_window_is_elevated`].
+/// Always `false` on other platforms.
+pub fn window_under_cursor_is_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT,
+        };
+
+        let mut point = POINT::default();
+        // SAFETY: GetCursorPos writes only to `point`; WindowFromPoint and
+        // GetAncestor only read and return a handle that may be null.
+        let window = unsafe {
+            if GetCursorPos(&mut point).is_err() {
+                return false;
+            }
+            GetAncestor(WindowFromPoint(point), GA_ROOT)
+        };
+        // SAFETY: the pseudo-handle from GetCurrentProcess is always valid and
+        // needs no closing.
+        let ours = unsafe { process_integrity_level(GetCurrentProcess()) }.ok();
+        let target = window_integrity(window);
+        log::debug!("Integrity levels: under the cursor {target:?}, Handy {ours:?}");
+        integrity_blocks_input(target, ours)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// handy-voice: an id for the focused top-level window, for the session focus
 /// guard. `None` when no window has focus, and always on other platforms.
 pub fn foreground_window_id() -> Option<u64> {
@@ -167,14 +203,22 @@ pub fn foreground_window_id() -> Option<u64> {
 
 #[cfg(target_os = "windows")]
 fn foreground_integrity() -> ForegroundIntegrity {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    // SAFETY: GetForegroundWindow takes no arguments and only reads.
+    window_integrity(unsafe { GetForegroundWindow() })
+}
+
+/// The integrity level of the process that owns `window`.
+#[cfg(target_os = "windows")]
+fn window_integrity(window: windows::Win32::Foundation::HWND) -> ForegroundIntegrity {
     use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
     // SAFETY: every handle is checked before use, and the process handle is
     // closed before returning.
     let level = unsafe {
-        let window = GetForegroundWindow();
         if window.is_invalid() {
             return ForegroundIntegrity::Unknown;
         }
