@@ -521,6 +521,7 @@ fn run_worker(
             input_silent: false,
             stop_time: Instant::now(),
             session: Some(delivery),
+            armed: false,
         };
         tauri::async_runtime::block_on(deliver_capture(pad_short_recording(segment.samples), ctx));
         // Blocks until the paste thread reports (or the delivery ended

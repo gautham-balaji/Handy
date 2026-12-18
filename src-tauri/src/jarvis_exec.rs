@@ -9,7 +9,8 @@
 //! error, panic, even a release that fails or panics), and keys Enigo still
 //! reports as held afterwards are released too. v1 never holds a key.
 //!
-//! Not wired in yet: nothing calls [`run`] until the next task.
+//! Wired into `deliver_capture` and the session worker only while the
+//! backend setting `jarvis_enabled` is on ([`command_in`] is the gate).
 
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -19,7 +20,67 @@ use std::time::{Duration, Instant};
 
 use enigo::{Axis, Direction, Enigo, Key, Keyboard, Mouse};
 use tauri::AppHandle;
-use voice_rules::{Action, KeyId, RateLimit};
+use voice_rules::{parse_command, Action, CommandParse, Config, Control, KeyId, RateLimit};
+
+/// What the pipeline does with an utterance that is a Jarvis command
+/// (design note 1.3). Nothing of it is ever pasted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JarvisStep {
+    /// Run the action on the paste thread.
+    Run(Action),
+    /// A wake phrase alone: arm the next utterance, with the arm beep.
+    Arm,
+    /// A few unmatched words after a wake phrase: the error beep.
+    Swallow,
+    /// "Jarvis, stop listening": the session ends; no arm, no beep.
+    Nothing,
+}
+
+/// A recognized command and what goes with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JarvisCommand {
+    pub(crate) step: JarvisStep,
+    /// A trailing "stop listening" (session only): end the session after.
+    pub(crate) control: Option<Control>,
+    /// `jarvis_arm_seconds` from the rules file, for [`JarvisStep::Arm`].
+    pub(crate) arm_seconds: u32,
+}
+
+/// The gate: the Jarvis command in the raw transcript `raw`, or `None` for
+/// normal dictation. With `enabled` false neither the rules file (`config`)
+/// nor the parser is touched, so every capture takes the existing path.
+/// `in_session` turns on the trailing "stop listening"; `armed` means a wake
+/// phrase alone came just before.
+pub(crate) fn command_in(
+    enabled: bool,
+    raw: &str,
+    config: impl FnOnce() -> std::sync::Arc<Config>,
+    in_session: bool,
+    armed: bool,
+) -> Option<JarvisCommand> {
+    if !enabled {
+        return None;
+    }
+    let base = config();
+    let cfg = Config {
+        enable_control: in_session,
+        ..(*base).clone()
+    };
+    let out = parse_command(raw, &cfg, armed);
+    let step = match out.parse {
+        CommandParse::NotCommand => return None,
+        CommandParse::Command(action) => JarvisStep::Run(action),
+        // Task 15 choice (a): the session ends anyway, so do not arm.
+        CommandParse::WakeOnly if out.control.is_some() => JarvisStep::Nothing,
+        CommandParse::WakeOnly => JarvisStep::Arm,
+        CommandParse::Unmatched => JarvisStep::Swallow,
+    };
+    Some(JarvisCommand {
+        step,
+        control: out.control,
+        arm_seconds: cfg.jarvis_arm_seconds,
+    })
+}
 
 /// What the executor needs from an input backend: Enigo in the app, a
 /// recorder in tests.
@@ -262,7 +323,7 @@ impl RateLimiter {
     }
 
     /// Forgets every count, for the end of a session.
-    #[allow(dead_code)] // wired in the next task
+    #[allow(dead_code)] // wired in the next commit (session mode)
     pub(crate) fn clear(&mut self) {
         self.recent.clear();
     }
@@ -272,13 +333,15 @@ impl RateLimiter {
 /// without one if it starts within `jarvis_arm_seconds`. One utterance uses
 /// the arm, whatever it turns out to be. Pure: every call takes the time.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // wired in the next task
 pub(crate) struct ArmDeadline {
     until: Option<Instant>,
 }
 
-#[allow(dead_code)] // wired in the next task
 impl ArmDeadline {
+    pub(crate) const fn new() -> Self {
+        Self { until: None }
+    }
+
     /// Arms from `at` for `seconds`: in a session `at` is when the wake
     /// phrase's speech ended; with the hotkey, when the arm beep played.
     /// Arming again replaces the deadline.
@@ -293,6 +356,7 @@ impl ArmDeadline {
     }
 
     /// Drops the arm ("Jarvis stop", end of session).
+    #[allow(dead_code)] // wired in the next commit (session mode)
     pub(crate) fn clear(&mut self) {
         self.until = None;
     }
@@ -419,7 +483,6 @@ fn preflight(
 
 /// What [`run`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // wired in the next task
 pub(crate) enum ActionOutcome {
     Done,
     Blocked(BlockReason),
@@ -427,6 +490,26 @@ pub(crate) enum ActionOutcome {
 }
 
 static LIMITER: Mutex<RateLimiter> = Mutex::new(RateLimiter::new());
+
+/// The single-hotkey arm (section 2.1): set when a wake phrase alone is
+/// heard, used by the next recording that starts in time.
+static RECORDING_ARM: Mutex<ArmDeadline> = Mutex::new(ArmDeadline::new());
+
+/// Arms the next recording for `seconds` from now (the arm beep).
+pub(crate) fn arm_next_recording(seconds: u32) {
+    RECORDING_ARM
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .arm(Instant::now(), seconds);
+}
+
+/// Whether a recording started at `start` is armed; uses the arm up.
+pub(crate) fn take_recording_arm(start: Instant) -> bool {
+    RECORDING_ARM
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take(start)
+}
 
 /// Section 3.3: handy-keys does not filter injected input, so Handy's own
 /// hotkeys see the keys Jarvis sends (an injected Escape would cancel a live
@@ -471,7 +554,6 @@ pub(crate) fn ignore_hotkeys_until_ms() -> u64 {
 /// Runs `action`: the checks, then the input under the paste lock. Plays the
 /// error beep when the action is blocked or fails. Call from a worker
 /// thread, never the main thread.
-#[allow(dead_code)] // wired in the next task
 pub(crate) fn run(app: &AppHandle, action: Action) -> ActionOutcome {
     let limits = crate::voice_rules_file::config(app).jarvis_rate_limit;
     let checked = {
@@ -538,13 +620,13 @@ impl Injector for EnigoInjector<'_> {
 /// The Windows system sounds Jarvis plays (decision 4): no new asset, and
 /// played even when Handy's audio feedback is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // wired in the next task (Confirm in v1.2)
 pub(crate) enum Beep {
     /// "Critical Stop": swallowed, blocked, rate-limited or cancelled.
     Error,
     /// "Default Beep": a wake phrase alone armed the next utterance.
     Armed,
     /// "Asterisk": a destructive action waits for confirmation (v1.2).
+    #[allow(dead_code)] // the v1.2 confirmation; not used in v1
     Confirm,
 }
 
@@ -1034,6 +1116,33 @@ mod tests {
         let mut c = FakeChecks::default();
         assert_eq!(check(Action::Scroll { notches: 5 }, &mut c), Ok(()));
         assert_eq!(c.asked, ["modifiers", "cursor"]);
+    }
+
+    #[test]
+    fn a_parsed_command_sends_only_its_own_input() {
+        // Nothing is pasted for a command: no Ctrl+V, no typed text.
+        let cfg = || std::sync::Arc::new(Config::default());
+        for text in [
+            "Jarvis new tab",
+            "Jarvis close tab",
+            "Jarvis switch window",
+            "Jarvis press enter",
+            "Jarvis scroll down",
+            "Jarvis stop",
+        ] {
+            let command = command_in(true, text, cfg, false, false).unwrap();
+            let JarvisStep::Run(action) = command.step else {
+                panic!("not an action: {text}");
+            };
+            let rec = performed(action);
+            for event in &rec.events {
+                if let Event::Key(key, _) = event {
+                    assert!(!matches!(key, Key::Unicode(_)), "{text}: typed text");
+                    assert_ne!(*key, letter('v'), "{text}: a paste");
+                }
+            }
+            assert!(rec.down.is_empty(), "{text}");
+        }
     }
 
     #[test]

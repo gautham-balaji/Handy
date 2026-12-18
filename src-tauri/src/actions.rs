@@ -2,6 +2,7 @@
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::audio_toolkit::VadPolicy;
+use crate::jarvis_exec::{self, ActionOutcome, Beep, BlockReason, JarvisCommand, JarvisStep};
 use crate::managers::audio::{recording_notice_code, AudioRecordingManager};
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -135,6 +136,11 @@ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// never answers would otherwise hold the dictation until a proxy gives up.
 const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// handy-voice Jarvis: whether the recording that is running was armed by a
+/// wake phrase alone just before (design note 2.1). Set at its start, read
+/// at its stop.
+static RECORDING_ARMED: AtomicBool = AtomicBool::new(false);
+
 /// Bumped per recording session, so a late paste from an earlier session
 /// doesn't reset the tray or hide the overlay of a newer one.
 static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
@@ -178,6 +184,9 @@ pub(crate) struct DeliveryContext {
     /// handy-voice: set for one utterance of a hands-free session; `None`
     /// for a normal recording, which is delivered exactly as before.
     pub(crate) session: Option<SessionDelivery>,
+    /// handy-voice Jarvis: a wake phrase alone came just before, so this
+    /// capture is a command even without one. Always false with Jarvis off.
+    pub(crate) armed: bool,
 }
 
 /// Delivers one finished capture: saves the WAV, transcribes, post-processes,
@@ -196,6 +205,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
         input_silent,
         stop_time,
         session: voice_session,
+        armed,
     } = ctx;
 
     if rm.was_cancelled_since(cancel_generation) {
@@ -276,6 +286,46 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                     transcription_time.elapsed(),
                     utils::redact_text(&transcription)
                 );
+
+                // handy-voice Jarvis (design note 1.3): a command is found on
+                // the raw transcript, before post-processing and the hook,
+                // and is never pasted. With `jarvis_enabled` off this is
+                // `None` and nothing below changes.
+                let jarvis = jarvis_exec::command_in(
+                    voice_session.is_none() && get_settings(&ah).jarvis_enabled,
+                    &transcription,
+                    || voice_rules_file::config(&ah),
+                    voice_session.is_some(),
+                    armed,
+                );
+                if let Some(command) = jarvis {
+                    if rm.was_cancelled_since(cancel_generation) {
+                        debug!("Transcription operation cancelled before a Jarvis command");
+                        utils::hide_recording_overlay(&ah);
+                        set_tray_state(&ah, TrayIconState::Idle);
+                        return;
+                    }
+                    // History keeps the raw transcript, as for dictation.
+                    if wav_saved {
+                        if let Err(err) =
+                            hm.save_entry(file_name, transcription, false, None, None, language)
+                        {
+                            error!("Failed to save history entry: {}", err);
+                        }
+                    }
+                    deliver_jarvis(
+                        command,
+                        JarvisFinish {
+                            app: ah,
+                            rm,
+                            cancel_generation,
+                            input_silent,
+                            sample_count,
+                            stop_time,
+                        },
+                    );
+                    return;
+                }
 
                 if post_process {
                     if use_streaming_overlay {
@@ -541,6 +591,108 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                 );
             }
         }
+    }
+}
+
+/// handy-voice: what [`deliver_jarvis`] needs besides the command.
+struct JarvisFinish {
+    app: AppHandle,
+    rm: Arc<AudioRecordingManager>,
+    cancel_generation: u64,
+    input_silent: bool,
+    sample_count: usize,
+    stop_time: Instant,
+}
+
+/// handy-voice: finishes a capture that is a Jarvis command (design note
+/// 1.3). Runs, arms or swallows it; never pastes. The beeps are system
+/// sounds, played whatever the audio feedback setting says.
+fn deliver_jarvis(command: JarvisCommand, f: JarvisFinish) {
+    let JarvisFinish {
+        app,
+        rm,
+        cancel_generation,
+        input_silent,
+        sample_count,
+        stop_time,
+    } = f;
+    let action = match command.step {
+        JarvisStep::Run(action) => action,
+        JarvisStep::Arm => {
+            jarvis_exec::arm_next_recording(command.arm_seconds);
+            jarvis_exec::system_beep(Beep::Armed);
+            debug!("jarvis armed");
+            finish_without_text(&app, input_silent, sample_count, stop_time);
+            return;
+        }
+        JarvisStep::Swallow => {
+            jarvis_exec::system_beep(Beep::Error);
+            debug!("jarvis unmatched result=swallowed");
+            finish_without_text(&app, input_silent, sample_count, stop_time);
+            return;
+        }
+        JarvisStep::Nothing => {
+            finish_without_text(&app, input_silent, sample_count, stop_time);
+            return;
+        }
+    };
+    let session = RECORDING_SESSION.load(Ordering::SeqCst);
+    let ah = app.clone();
+    // Off the async runtime, like a paste: the input hops to the main thread.
+    let spawned = std::thread::Builder::new()
+        .name("jarvis".into())
+        .spawn(move || {
+            if rm.was_cancelled_since(cancel_generation) {
+                debug!("Transcription operation cancelled before a Jarvis command");
+                utils::hide_recording_overlay(&ah);
+                set_tray_state(&ah, TrayIconState::Idle);
+                return;
+            }
+            let owns_ui = || RECORDING_SESSION.load(Ordering::SeqCst) == session;
+            let (outcome, notice) = command_outcome(&jarvis_exec::run(&ah, action));
+            match (owns_ui(), notice) {
+                (true, Some(notice)) => notices::raise(&ah, notice),
+                (true, None) => {
+                    notices::clear(&ah, NoticeSource::Dictation);
+                    utils::hide_recording_overlay(&ah);
+                }
+                (false, Some(notice)) => notices::raise_without_overlay(&ah, notice),
+                (false, None) => {}
+            }
+            if owns_ui() {
+                set_tray_state(&ah, TrayIconState::Idle);
+            }
+            emit_transcription_complete(&ah, outcome, sample_count, stop_time);
+        });
+    if let Err(e) = spawned {
+        error!("Failed to start the Jarvis thread: {:?}", e);
+        utils::hide_recording_overlay(&app);
+        set_tray_state(&app, TrayIconState::Idle);
+        emit_transcription_complete(&app, TranscriptionOutcome::Failed, sample_count, stop_time);
+    }
+}
+
+/// handy-voice: how a Jarvis action's result shows (design note 1.3): typed
+/// when it ran, failed otherwise. An elevated window gets the paste's notice;
+/// a rate limit or held modifier keys only the error beep `run` played.
+fn command_outcome(outcome: &ActionOutcome) -> (TranscriptionOutcome, Option<Notice>) {
+    match outcome {
+        ActionOutcome::Done => (TranscriptionOutcome::Typed, None),
+        ActionOutcome::Blocked(BlockReason::Elevated) => (
+            TranscriptionOutcome::Failed,
+            Some(Notice::new(
+                NoticeCode::PasteBlockedElevated,
+                NoticeSource::Dictation,
+            )),
+        ),
+        ActionOutcome::Blocked(_) => (TranscriptionOutcome::Failed, None),
+        ActionOutcome::Failed(e) => (
+            TranscriptionOutcome::Failed,
+            Some(
+                Notice::new(NoticeCode::PasteFailed, NoticeSource::Dictation)
+                    .with_detail(e.clone()),
+            ),
+        ),
     }
 }
 
@@ -994,6 +1146,11 @@ impl ShortcutAction for TranscribeAction {
         // Get the microphone mode to determine audio feedback timing
         let plan_started = Instant::now();
         let settings = get_settings(app);
+        // handy-voice Jarvis (design note 2.1): a wake phrase alone in the
+        // last recording arms this one if it starts in time. Always false,
+        // and the arm never read, with Jarvis off.
+        let armed = settings.jarvis_enabled && jarvis_exec::take_recording_arm(start_time);
+        RECORDING_ARMED.store(armed, Ordering::SeqCst);
         let is_always_on = settings.always_on_microphone;
 
         let selected_model_info = app
@@ -1174,6 +1331,7 @@ impl ShortcutAction for TranscribeAction {
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
         let post_process = self.post_process;
         let cancel_generation = rm.cancel_generation();
+        let armed = RECORDING_ARMED.swap(false, Ordering::SeqCst);
 
         tauri::async_runtime::spawn(async move {
             let _guard = FinishGuard(ah.clone(), Arc::clone(&tm));
@@ -1206,6 +1364,7 @@ impl ShortcutAction for TranscribeAction {
                         input_silent,
                         stop_time,
                         session: None,
+                        armed,
                     },
                 )
                 .await;
@@ -1291,7 +1450,7 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_voice_rules, complete_unless_cancelled, is_blank_transcription,
+        apply_voice_rules, command_outcome, complete_unless_cancelled, is_blank_transcription,
         non_blank_post_processed_text, post_process_transcription, should_use_streaming_overlay,
         strip_invisible_chars, strip_think_block, PostProcessOutcome,
     };
@@ -1307,6 +1466,138 @@ mod tests {
     fn rules(enabled: bool, text: &str) -> (String, bool) {
         let config = voice_rules::Config::default();
         apply_voice_rules(enabled.then_some(&config), text.to_string())
+    }
+
+    // ---- handy-voice Jarvis: the gate and the branches of deliver_capture.
+    use super::TranscriptionOutcome;
+    use crate::jarvis_exec::{
+        command_in, ActionOutcome, ArmDeadline, BlockReason, JarvisCommand, JarvisStep,
+    };
+    use crate::notices::NoticeCode;
+    use voice_rules::{Action, Config};
+
+    fn defaults() -> Arc<Config> {
+        Arc::new(Config::default())
+    }
+
+    /// What `deliver_capture` does with one single-recording transcript.
+    fn single(text: &str, armed: bool) -> Option<JarvisCommand> {
+        command_in(true, text, defaults, false, armed)
+    }
+
+    fn step(text: &str, armed: bool) -> Option<JarvisStep> {
+        single(text, armed).map(|c| c.step)
+    }
+
+    #[test]
+    fn jarvis_off_takes_no_jarvis_path() {
+        // With jarvis_enabled false the rules file is not even read, and every
+        // transcript goes down the existing paste path unchanged.
+        for text in [
+            "Jarvis new tab",
+            "Jarvis",
+            "Hey Jarvis, scroll down.",
+            "Jarvis open the door",
+            "Jarvis stop listening",
+            "scroll down",
+            "Sounds good. Send.",
+        ] {
+            for (in_session, armed) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let command = command_in(
+                    false,
+                    text,
+                    || panic!("the rules file was read with Jarvis off"),
+                    in_session,
+                    armed,
+                );
+                assert_eq!(command, None, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_recording_jarvis_branches() {
+        assert_eq!(
+            step("Jarvis new tab", false),
+            Some(JarvisStep::Run(Action::NewTab))
+        );
+        assert_eq!(
+            step("Hey Jarvis, scroll down please.", false),
+            Some(JarvisStep::Run(Action::Scroll { notches: 5 }))
+        );
+        assert_eq!(step("Jarvis.", false), Some(JarvisStep::Arm));
+        assert_eq!(
+            step("Jarvis open the door", false),
+            Some(JarvisStep::Swallow)
+        );
+        // Normal dictation: the existing path, post-processing and hook included.
+        for text in [
+            "I told Jarvis about the trip",
+            "Sounds good. Jarvis new tab.",
+            "Jarvis is my favourite character in films",
+            "scroll down",
+        ] {
+            assert_eq!(step(text, false), None, "{text:?}");
+        }
+        // A single recording has no session control: two unmatched words.
+        let stop = single("Jarvis stop listening", false).unwrap();
+        assert_eq!((stop.step, stop.control), (JarvisStep::Swallow, None));
+        // The arm length comes from the rules file.
+        let c = Arc::new(Config::from_json(r#"{"jarvis_arm_seconds": 7}"#).unwrap());
+        let arm = command_in(true, "Jarvis", move || c, false, false).unwrap();
+        assert_eq!((arm.step, arm.arm_seconds), (JarvisStep::Arm, 7));
+        assert_eq!(single("Jarvis", false).unwrap().arm_seconds, 4);
+    }
+
+    #[test]
+    fn jarvis_alone_arms_the_next_recording_until_it_expires() {
+        let t0 = std::time::Instant::now();
+        let secs = |s: u64| t0 + Duration::from_secs(s);
+        let arm = single("Jarvis", false).unwrap();
+        assert_eq!(arm.step, JarvisStep::Arm);
+        // The next recording starts 3 s after the arm beep: a command.
+        let mut deadline = ArmDeadline::new();
+        deadline.arm(t0, arm.arm_seconds);
+        let armed = deadline.take(secs(3));
+        assert!(armed);
+        assert_eq!(
+            step("scroll down", armed),
+            Some(JarvisStep::Run(Action::Scroll { notches: 5 }))
+        );
+        // One recording uses the arm: the one after is dictation again.
+        assert_eq!(step("scroll down", deadline.take(secs(4))), None);
+        // Started 6 s after the beep: expired, so pasted as text.
+        deadline.arm(t0, arm.arm_seconds);
+        let armed = deadline.take(secs(6));
+        assert!(!armed);
+        assert_eq!(step("scroll down", armed), None);
+        // Armed but long: still dictation; armed and a few odd words: swallowed.
+        assert_eq!(step("this is a normal sentence", true), None);
+        assert_eq!(step("thanks", true), Some(JarvisStep::Swallow));
+    }
+
+    #[test]
+    fn jarvis_command_outcomes() {
+        assert_eq!(
+            command_outcome(&ActionOutcome::Done),
+            (TranscriptionOutcome::Typed, None)
+        );
+        let (outcome, notice) = command_outcome(&ActionOutcome::Blocked(BlockReason::Elevated));
+        assert_eq!(outcome, TranscriptionOutcome::Failed);
+        assert_eq!(
+            notice.map(|n| n.code),
+            Some(NoticeCode::PasteBlockedElevated)
+        );
+        for reason in [BlockReason::RateLimited, BlockReason::ModifiersHeld] {
+            assert_eq!(
+                command_outcome(&ActionOutcome::Blocked(reason)),
+                (TranscriptionOutcome::Failed, None)
+            );
+        }
+        let (outcome, notice) = command_outcome(&ActionOutcome::Failed("x".into()));
+        assert_eq!(outcome, TranscriptionOutcome::Failed);
+        assert_eq!(notice.map(|n| n.code), Some(NoticeCode::PasteFailed));
     }
 
     #[test]
