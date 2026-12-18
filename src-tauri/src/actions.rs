@@ -16,6 +16,7 @@ use crate::tray::{set_tray_state, TrayIconState};
 use crate::utils::{
     self, show_processing_overlay, show_recording_overlay, show_transcribing_overlay,
 };
+use crate::voice_rules_file;
 use crate::TranscriptionCoordinator;
 use log::{debug, error, warn};
 use once_cell::sync::Lazy;
@@ -99,15 +100,19 @@ fn finish_without_text(
     emit_transcription_complete(app, empty_outcome(input_silent), sample_count, stop_time);
 }
 
-/// handy-voice: when `enabled`, runs the `voice_rules` engine (spoken
-/// formatting, trailing "send") on the text about to be pasted. Returns the
-/// text to paste and whether to press the submit key after it. Disabled, the
-/// text passes through unchanged and nothing extra is submitted.
-fn apply_voice_rules(enabled: bool, text: String) -> (String, bool) {
-    if !enabled || text.is_empty() {
+/// handy-voice: with a `config` (voice rules on), runs the `voice_rules`
+/// engine (spoken formatting, trailing "send") on the text about to be
+/// pasted. Returns the text to paste and whether to press the submit key
+/// after it. Without one, the text passes through unchanged and nothing extra
+/// is submitted.
+fn apply_voice_rules(config: Option<&voice_rules::Config>, text: String) -> (String, bool) {
+    let Some(config) = config else {
+        return (text, false);
+    };
+    if text.is_empty() {
         return (text, false);
     }
-    let out = voice_rules::process(&text, &voice_rules::Config::default());
+    let out = voice_rules::process(&text, config);
     // `changed` is false when no rule fired; `text` is then the input as given.
     if out.changed {
         // Lengths only: no transcript content in the log.
@@ -330,12 +335,16 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                 let (final_text, force_submit, control) = match &voice_session {
                     // A session also listens for "stop listening", with or
                     // without voice rules.
-                    Some(_) => {
-                        session::apply_rules(get_settings(&ah).voice_rules_enabled, final_text)
-                    }
+                    Some(_) => session::apply_rules(
+                        get_settings(&ah).voice_rules_enabled,
+                        final_text,
+                        &voice_rules_file::config(&ah),
+                    ),
                     None => {
-                        let (text, submit) =
-                            apply_voice_rules(get_settings(&ah).voice_rules_enabled, final_text);
+                        let config = get_settings(&ah)
+                            .voice_rules_enabled
+                            .then(|| voice_rules_file::config(&ah));
+                        let (text, submit) = apply_voice_rules(config.as_deref(), final_text);
                         (text, submit, None)
                     }
                 };
@@ -1295,7 +1304,8 @@ mod tests {
     use std::time::Duration;
 
     fn rules(enabled: bool, text: &str) -> (String, bool) {
-        apply_voice_rules(enabled, text.to_string())
+        let config = voice_rules::Config::default();
+        apply_voice_rules(enabled.then_some(&config), text.to_string())
     }
 
     #[test]
@@ -1318,6 +1328,22 @@ mod tests {
         assert_eq!(
             rules(true, "Sounds good. Send."),
             ("Sounds good.".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn voice_rules_use_the_given_config() {
+        let strict = voice_rules::Config {
+            send_relaxed: false,
+            ..voice_rules::Config::default()
+        };
+        assert_eq!(
+            apply_voice_rules(Some(&strict), "Sounds good send".to_string()),
+            ("Sounds good send".to_string(), false)
+        );
+        assert_eq!(
+            rules(true, "Sounds good send"),
+            ("Sounds good".to_string(), true)
         );
     }
 

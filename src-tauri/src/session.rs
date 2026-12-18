@@ -177,18 +177,23 @@ pub(crate) struct SessionReport {
     pub(crate) control: Option<Control>,
 }
 
-/// The voice rules for one session utterance: formatting and "send" follow
-/// `voice_rules_enabled`, and "stop listening" is always recognized, then
-/// removed from the text (owner decision 2). Returns the text to paste,
-/// whether to submit, and the control.
-pub(crate) fn apply_rules(formatting: bool, text: String) -> (String, bool, Option<Control>) {
+/// The voice rules for one session utterance, from `base` (the rules file
+/// or the defaults): formatting and "send" follow `voice_rules_enabled`, and
+/// a stop phrase ("stop listening") is always recognized, then removed from
+/// the text (owner decision 2). Returns the text to paste, whether to submit,
+/// and the control.
+pub(crate) fn apply_rules(
+    formatting: bool,
+    text: String,
+    base: &voice_rules::Config,
+) -> (String, bool, Option<Control>) {
     if text.is_empty() {
         return (text, false, None);
     }
     let config = voice_rules::Config {
         enable_formatting: formatting,
         enable_control: true,
-        ..voice_rules::Config::default()
+        ..base.clone()
     };
     let out = voice_rules::process(&text, &config);
     if out.changed {
@@ -820,19 +825,49 @@ mod tests {
 
     const STOP: Option<Control> = Some(Control::StopListening);
 
+    /// The session rules with the default config (no rules file).
+    fn rules(formatting: bool, text: String) -> (String, bool, Option<Control>) {
+        apply_rules(formatting, text, &voice_rules::Config::default())
+    }
+
     #[test]
-    fn stop_listening_is_heard_with_voice_rules_off() {
+    fn session_rules_use_the_rules_file_config() {
+        let base = voice_rules::Config::from_json(
+            r#"{"stop_phrases": ["end session"], "send_relaxed": false}"#,
+        )
+        .unwrap();
+        // The control-only check (voice rules off) hears the file's stop phrase.
         assert_eq!(
-            apply_rules(false, "Thanks. Stop listening.".into()),
+            apply_rules(false, "Thanks. End session.".into(), &base),
             ("Thanks.".into(), false, STOP)
         );
         assert_eq!(
-            apply_rules(false, "Stop listening.".into()),
+            apply_rules(false, "Thanks. Stop listening.".into(), &base),
+            ("Thanks. Stop listening.".into(), false, None)
+        );
+        assert_eq!(
+            apply_rules(true, "Sounds good send".into(), &base),
+            ("Sounds good send".into(), false, None)
+        );
+        assert_eq!(
+            rules(true, "Sounds good send".into()),
+            ("Sounds good".into(), true, None)
+        );
+    }
+
+    #[test]
+    fn stop_listening_is_heard_with_voice_rules_off() {
+        assert_eq!(
+            rules(false, "Thanks. Stop listening.".into()),
+            ("Thanks.".into(), false, STOP)
+        );
+        assert_eq!(
+            rules(false, "Stop listening.".into()),
             (String::new(), false, STOP)
         );
         // Rules off: no formatting, no send.
         assert_eq!(
-            apply_rules(false, "Okay. Send.".into()),
+            rules(false, "Okay. Send.".into()),
             ("Okay. Send.".into(), false, None)
         );
     }
@@ -840,11 +875,11 @@ mod tests {
     #[test]
     fn stop_listening_with_voice_rules_on_keeps_formatting_and_send() {
         assert_eq!(
-            apply_rules(true, "Okay. Send. Stop listening.".into()),
+            rules(true, "Okay. Send. Stop listening.".into()),
             ("Okay.".into(), true, STOP)
         );
         assert_eq!(
-            apply_rules(true, "Hello new line world".into()),
+            rules(true, "Hello new line world".into()),
             ("Hello\nworld".into(), false, None)
         );
     }
@@ -854,15 +889,12 @@ mod tests {
         for formatting in [false, true] {
             let text = "I will stop listening to music.";
             assert_eq!(
-                apply_rules(formatting, text.into()),
+                rules(formatting, text.into()),
                 (text.into(), false, None),
                 "formatting={formatting}"
             );
         }
-        assert_eq!(
-            apply_rules(true, String::new()),
-            (String::new(), false, None)
-        );
+        assert_eq!(rules(true, String::new()), (String::new(), false, None));
     }
 
     #[test]
