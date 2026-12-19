@@ -1,6 +1,7 @@
 # Design: hands-free standby ("Hey Jarvis" starts a session)
 
-Status: final design; the owner's decisions are in 12.1. No standby code yet, only the measurement script (8.1).
+Status: Batches 1 and 2 are implemented, off by default (`standby_enabled`). The decisions are in 12.1, and what was
+built differently is in 12.4 and 12.5. **Next: the owner measures (section 8).** Batch 3 waits for the result.
 Based on `voice-layer` with Jarvis v1 built and manually tested.
 Citations are `file:line` under `handy-upstream/src-tauri/src/` unless another root is named. Items not checked
 against code or on the owner's laptop are marked **Assumption**; section 12.3 lists them all.
@@ -985,7 +986,7 @@ pass, or after the owner decides how to tune.
 - with `standby_enabled` false anything behaves differently;
 - a test would need real audio or real input.
 
-### Batch 1: pure, no OS code (commits 1-4)
+### Batch 1: pure, no OS code (commits 1-4): done
 
 1. **`feat(engine): parse standby phrases and the standby rules-file keys`**
    - Files: `voice/rules-engine/src/jarvis.rs` (or a new `standby.rs` module), `src/lib.rs` (`Config` fields and
@@ -1009,7 +1010,9 @@ pass, or after the owner decides how to tune.
    - Tests: the settings default and old-file tests.
    - Stop if: `src/bindings.ts` is dirty when the commit starts; ask the owner (11.4).
 
-### Batch 2: wiring, behind `standby_enabled` (commits 5-9)
+### Batch 2: wiring, behind `standby_enabled` (commits 5-9): done
+
+Deviations are in 12.5.
 
 5. **`feat: discreet transcription and a standby model hold`**
    - Files: `managers/transcription.rs` (`transcribe_discreet`, `standby_hold` in the idle watcher and in
@@ -1198,3 +1201,65 @@ Where Batch 1 differs from this note, or had to fill a gap in it, the code as bu
 - A dead microphone plays its tone once, not on every retry.
 - The `standby_max_hours` clock restarts when the user resumes.
 - "Jarvis scroll down. Stop listening." in standby is `Unmatched`: there is no session to end.
+
+### 12.5 Batch 2 deviations and decisions (2026-12-19)
+
+Where Batch 2 differs from this note, or had to fill a gap in it, the code as built is the decision.
+
+**The indicator (3.4):**
+
+- **Standby asks for the indicator and waits for both answers before the microphone opens.** The tray answers once
+  its icon and menu are applied, and the overlay once its page has drawn the pill. Nothing waits for the main thread:
+  the answers come back through the coordinator. Standby therefore listens again a moment after a dictation ends, not
+  at the same instant.
+- **If either part fails, at the start or later, standby turns off** with the standby-off tone and logs
+  `refused reason=no_indicator`. The page gets about 21 s to draw the pill, because it may still be loading when Handy
+  starts. While listening, the worker also checks every 5 s that the overlay window exists.
+- **With the tray icon off,** only the pill must show. Windows refuses to change a hidden icon.
+- **The pill hides while paused** (1.1). It shows "Standby" and a dot that does not move, so that drawing it costs
+  nothing, and it has no cancel button.
+- **A late hide brings the pill back instead of hiding it.** A paste that outlives its dictation, or the end of a
+  session, cannot take it down. In the same way, a late `Idle` does not change the tray while standby listens.
+- **A notice covers the pill for its 4 seconds.** The tray still shows standby. If standby is only about to listen, it
+  waits for the notice to end.
+- **The pill's window takes the mouse clicks in its area,** as the recording overlay does, and now for hours. The
+  area is 266 x 50 points at the overlay position.
+
+**The tray:**
+
+- **The check item "Standby" exists only while `standby_enabled` is true.** Checked means on, also during a dictation.
+  There is no separate "Resume standby" item: clicking the unchecked item resumes, also after "Jarvis, stop listening".
+- **If standby is off because it could not start or had to stop,** clicking the item tries again.
+- **The icon is the recording icon** (decision 11), and the tooltip tells them apart. Paused shows the normal icon with
+  the tooltip "Standby paused".
+
+**Starting and stopping:**
+
+- `standby_enabled` starts standby only when Handy starts. The setting can only change in the settings file, and the
+  script refuses to edit that while Handy runs.
+- Quitting Handy closes the microphone first, but waits no longer than 1 s for it.
+- A crash of the standby worker turns standby off. The crash message prints only where it happened, never what it
+  says, because it could contain heard words.
+
+**Listening:**
+
+- A dictation that takes the microphone from standby keeps the stream and the model, so nothing is reopened after it.
+- A result that comes more than 4 s after the end of the utterance is dropped, for example when a file transcription
+  held the model.
+- A sound without words does not use up the arm (1.4).
+- The timing keys in `voice-rules.json` (`standby_silence_ms` and the like) apply the next time standby starts to
+  listen, not at once.
+
+**Known limits:**
+
+- **"Jarvis, press enter" still works in a session started by voice.** Only the spoken "send" and `auto_submit` are
+  off there (6.2). Every v1 command stays allowed in a session (6.3).
+- **A very short voice-started session can lose its words to the focus guard.** If the words began in standby (the
+  seed of 2.4) and the session is stopped before its first pause, the session does not know which window was focused
+  when they began. The guard then treats that as a focus change and does not paste them. Pausing before stopping
+  avoids it.
+- **A microphone that dies while standby listens goes unnoticed until Batch 3** adds the supervisor (4.4). The pill
+  stays up and standby hears nothing. None of the automatic pauses exist before that either.
+
+**The script (9.3):** `-Standby -On` does not turn on Jarvis commands. It warns when they are off and says how to turn
+them on.
