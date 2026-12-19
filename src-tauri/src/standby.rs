@@ -1,21 +1,36 @@
 //! handy-voice: hands-free standby, where Handy listens for "Hey Jarvis" while
 //! nobody is dictating. Design: voice/docs/design/standby-wake.md.
 //!
-//! This file holds only the decisions: which state standby is in
+//! This file holds the decisions and the worker that carries them out
+//! ([`Worker`]). The decisions: which state standby is in
 //! ([`StandbyController`]), which speech is worth transcribing ([`AsrGate`]),
 //! what a transcript means ([`act_on`]) and what pauses standby
-//! ([`pause_reasons`]). It opens no microphone, plays nothing and sends no
-//! input; the app does that through [`StandbyHost`].
+//! ([`pause_reasons`]). Those open no microphone, play nothing and send no
+//! input; the app does that through [`StandbyHost`] and [`WorkerHost`].
 //!
 //! Privacy: speech that is not a wake phrase or a command is transcribed only
 //! to be discarded. Nothing here returns or logs any of its words, and
 //! [`standby_log`] cannot be given text that was not written in the source.
 
+use crate::audio_toolkit::audio::Segment;
 use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
 use crate::audio_toolkit::segmenter::{Cut, SegmenterConfig};
+use crate::jarvis_exec::{self, ArmDeadline, Beep};
+use crate::managers::audio::{pad_short_recording, AudioRecordingManager, StandbyCapture};
+use crate::managers::transcription::TranscriptionManager;
+use crate::session;
+use crate::settings::get_settings;
+use crate::utils;
+use crate::voice_rules_file;
+use crate::TranscriptionCoordinator;
+use std::cell::Cell;
+use std::io::Write;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
+use tauri::{AppHandle, Manager};
 use voice_rules::{Action, Config, StandbyParse};
 
 // ---- logging
@@ -31,6 +46,41 @@ fn standby_line(code: &'static str, numbers: &[(&'static str, u64)]) -> String {
         line.push_str(&format!(" {name}={n}"));
     }
     line
+}
+
+thread_local! {
+    static DISCREET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread is inside [`discreetly`].
+pub(crate) fn is_discreet() -> bool {
+    DISCREET.try_with(Cell::get).unwrap_or(false)
+}
+
+/// Runs `work`, which handles words heard in standby. A crash message can
+/// quote them (a slicing error does), so on this thread and until `work` is
+/// done, the panic hook prints only where it crashed.
+pub(crate) fn discreetly<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DISCREET.set(self.0);
+        }
+    }
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !is_discreet() {
+                return usual(info);
+            }
+            if let Some(at) = info.location() {
+                let _ = writeln!(std::io::stderr(), "standby crashed at {at}");
+            }
+        }));
+    });
+    let _restore = Restore(DISCREET.replace(true));
+    work()
 }
 
 // ---- what pauses standby
@@ -401,6 +451,27 @@ impl StandbyController {
         self.settle(host, true);
     }
 
+    /// Runs `change` with standby's microphone closed, then listens again. If
+    /// a recording has the microphone, `change` deals with that itself.
+    fn around_microphone_change<T>(
+        &mut self,
+        host: &mut (impl StandbyHost + ?Sized),
+        change: impl FnOnce() -> T,
+    ) -> T {
+        if !self.listening {
+            return change();
+        }
+        host.stop_listening();
+        self.listening = false;
+        self.holds = false;
+        // Not unloaded: standby needs the model again in a moment.
+        host.release(false);
+        host.hide_indicator();
+        let result = change();
+        self.settle(host, false);
+        result
+    }
+
     /// Opens or closes the microphone to match the state. `announce`: play
     /// the on tone if standby starts listening.
     fn settle(&mut self, host: &mut (impl StandbyHost + ?Sized), announce: bool) {
@@ -487,6 +558,8 @@ impl StandbyController {
 
 /// The controller and what it controls, while standby is on.
 struct Running {
+    /// Which run of the worker belongs to it.
+    run: u64,
     controller: StandbyController,
     host: Box<dyn StandbyHost + Send>,
 }
@@ -498,15 +571,48 @@ struct Slot(Mutex<Option<Running>>);
 static STANDBY: Slot = Slot(Mutex::new(None));
 
 impl Slot {
+    fn lock(&self) -> MutexGuard<'_, Option<Running>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Runs `f` on the running standby. Forgets it once it is off.
     fn with(&self, f: impl FnOnce(&mut StandbyController, &mut dyn StandbyHost)) {
-        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        self.with_any(None, f);
+    }
+
+    /// [`Self::with`], only if it is still the one `run` belongs to.
+    fn with_run(&self, run: u64, f: impl FnOnce(&mut StandbyController, &mut dyn StandbyHost)) {
+        self.with_any(Some(run), f);
+    }
+
+    fn with_any(
+        &self,
+        run: Option<u64>,
+        f: impl FnOnce(&mut StandbyController, &mut dyn StandbyHost),
+    ) {
+        let mut slot = self.lock();
         let Some(running) = slot.as_mut() else {
             return;
         };
+        if run.is_some_and(|run| run != running.run) {
+            return;
+        }
         f(&mut running.controller, running.host.as_mut());
         if running.controller.state() == StandbyState::Off {
             *slot = None;
+        }
+    }
+
+    fn around_microphone_change<T>(&self, change: impl FnOnce() -> T) -> T {
+        let mut slot = self.lock();
+        match slot.as_mut() {
+            Some(running) => running
+                .controller
+                .around_microphone_change(running.host.as_mut(), change),
+            None => {
+                drop(slot);
+                change()
+            }
         }
     }
 
@@ -738,7 +844,7 @@ pub(crate) enum StandbyAct {
 
 /// Whether `action` is in the standby safe set. Two scroll commands set to
 /// the same amount do the same thing, so either one allows it.
-fn allowed_in_standby(action: Action, config: &Config) -> bool {
+pub(crate) fn allowed_in_standby(action: Action, config: &Config) -> bool {
     match action {
         Action::Press(key) => config.standby_keys.contains(&key),
         action => config
@@ -840,6 +946,17 @@ impl StandbyStats {
         }
     }
 
+    /// Counts a segment that waited behind a newer one, or that could not be
+    /// a wake phrase or a command at all.
+    fn pass_over(&mut self, candidate: bool) {
+        self.segments += 1;
+        self.skip(if candidate {
+            SkipReason::Stale
+        } else {
+            SkipReason::Long
+        });
+    }
+
     /// Moves what the standby sink counted since the last call into `blips`.
     /// The sink drops those itself, so they never come by as segments.
     pub(crate) fn take_blips(&mut self, sink_count: &AtomicU64) {
@@ -876,6 +993,528 @@ impl StandbyStats {
             ..Self::default()
         };
     }
+}
+
+// ---- the worker
+
+/// How often the worker looks up when nobody speaks: whether standby is still
+/// turned on, and whether the counts are due.
+const TICK: Duration = Duration::from_secs(5);
+/// An utterance is not acted on later than this after it ended, however long
+/// its transcription had to wait (a file job may be using the model).
+const TOO_LATE: Duration = Duration::from_millis(4000);
+
+/// One stretch of listening, from when standby got the microphone until it
+/// gave it up. `segments` closes then.
+struct Capture {
+    id: u64,
+    segments: mpsc::Receiver<Segment>,
+    /// The utterances the sink dropped as too short.
+    blips: Arc<AtomicU64>,
+}
+
+/// What the worker needs from the app; tests fake it. There is nothing here
+/// to store speech or text with, and `log` takes no text.
+trait WorkerHost {
+    fn now(&self) -> Instant;
+    /// The `standby_enabled` setting.
+    fn enabled(&self) -> bool;
+    /// The `jarvis_enabled` setting.
+    fn jarvis_on(&self) -> bool;
+    fn config(&self) -> Arc<Config>;
+    /// Whether standby still listens with this [`Capture`], so what it heard
+    /// counts.
+    fn is_current(&self, capture: u64) -> bool;
+    /// The words in a clip, without a trace. `None` when that failed.
+    fn transcribe(&mut self, samples: Vec<f32>) -> Option<String>;
+    fn start_session(&mut self);
+    fn pause(&mut self);
+    /// Runs a command of the safe set, if the focus policy allows it in the
+    /// window that was focused (`onset`) when it was said.
+    fn run(&mut self, action: Action, onset: Option<u64>);
+    /// A command that is not in the safe set.
+    fn refuse(&mut self);
+    fn beep(&mut self, beep: Beep);
+    fn log(&mut self, code: &'static str, numbers: &[(&'static str, u64)]);
+}
+
+/// What an utterance depends on from before it. It ends with its [`Capture`],
+/// so an arm never reaches into a session or past one.
+#[derive(Default)]
+struct Earlier {
+    last: Option<SegmentInfo>,
+    arm: ArmDeadline,
+}
+
+/// Turns what standby hears into actions, one utterance at a time.
+struct Worker {
+    gate: AsrGate,
+    stats: StandbyStats,
+}
+
+impl Worker {
+    fn new() -> Self {
+        Self {
+            gate: AsrGate::new(&Config::default()),
+            stats: StandbyStats::default(),
+        }
+    }
+
+    /// Works until standby is turned off.
+    fn run(&mut self, captures: &mpsc::Receiver<Capture>, host: &mut impl WorkerHost) {
+        while self.tick(host) {
+            match captures.recv_timeout(TICK) {
+                Ok(capture) => self.listen(&capture, host),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// One [`Capture`], until the microphone goes to something else.
+    fn listen(&mut self, capture: &Capture, host: &mut impl WorkerHost) {
+        let mut earlier = Earlier::default();
+        while self.tick(host) {
+            let next = capture.segments.recv_timeout(TICK);
+            self.stats.take_blips(&capture.blips);
+            match next {
+                Ok(segment) => self.on_speech(segment, capture, &mut earlier, host),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// Whether standby is still turned on. Logs the counts when they are due.
+    fn tick(&mut self, host: &mut impl WorkerHost) -> bool {
+        self.stats
+            .log_if_due(host.now(), |code, numbers| host.log(code, numbers));
+        host.enabled()
+    }
+
+    /// `first` and whatever else waits. Only the newest utterance that could
+    /// be a wake phrase or a command is transcribed, and its words are gone
+    /// when this returns.
+    fn on_speech(
+        &mut self,
+        first: Segment,
+        capture: &Capture,
+        earlier: &mut Earlier,
+        host: &mut impl WorkerHost,
+    ) {
+        let mut waiting = vec![first];
+        waiting.extend(capture.segments.try_iter());
+        if !host.is_current(capture.id) {
+            return;
+        }
+        let config = host.config();
+        self.gate.configure(&config);
+        let infos: Vec<SegmentInfo> = waiting
+            .iter()
+            .map(|segment| {
+                let last = earlier.last.as_ref();
+                let info = SegmentInfo {
+                    // Not cut at a pause, as far as anyone knows.
+                    cut: segment.cut.unwrap_or(Cut::HardCut),
+                    samples: segment.samples.len(),
+                    continues_long_speech: continues_long_speech(
+                        last,
+                        segment.speech_start,
+                        &config,
+                    ),
+                    speech_start: segment.speech_start,
+                    speech_end: segment.speech_end,
+                };
+                earlier.last = Some(info);
+                info
+            })
+            .collect();
+        let newest = self.gate.newest_candidate(&infos);
+        for (i, info) in infos.iter().enumerate() {
+            if Some(i) != newest {
+                self.stats.pass_over(self.gate.is_candidate(info));
+            }
+        }
+        let Some(newest) = newest else {
+            // Someone went on talking after the wake phrase.
+            earlier.arm.clear();
+            return;
+        };
+        let info = infos[newest];
+        let Segment { samples, onset, .. } = waiting.swap_remove(newest);
+        drop(waiting);
+
+        let jarvis_on = host.jarvis_on();
+        let arm = earlier.arm;
+        let armed = match info.speech_start {
+            Some(start) if jarvis_on => earlier.arm.take(start),
+            _ => {
+                earlier.arm.clear();
+                false
+            }
+        };
+        let mut heard_words = false;
+        let act = hear(
+            &info,
+            host.now(),
+            &mut self.gate,
+            || {
+                let text = host.transcribe(pad_short_recording(samples));
+                heard_words = text.as_ref().is_some_and(|t| !t.trim().is_empty());
+                text
+            },
+            &Context {
+                config: &config,
+                armed,
+                jarvis_on,
+            },
+            &mut self.stats,
+        );
+        if !heard_words {
+            // A noise, such as Handy's own tone, does not use the arm up.
+            earlier.arm = arm;
+        }
+
+        // The transcription took a while: a hotkey may have come first.
+        let now = host.now();
+        if !host.enabled() || !host.is_current(capture.id) {
+            return;
+        }
+        let ended = info.speech_end.unwrap_or(now);
+        if now.saturating_duration_since(ended) > TOO_LATE {
+            return;
+        }
+        match act {
+            StandbyAct::StartSession => host.start_session(),
+            StandbyAct::PauseStandby => host.pause(),
+            StandbyAct::Arm => {
+                earlier.arm.arm(ended, config.jarvis_arm_seconds);
+                host.beep(Beep::Armed);
+            }
+            StandbyAct::Run(action) => host.run(action, onset),
+            StandbyAct::NotAllowed => host.refuse(),
+            StandbyAct::Unmatched => host.beep(Beep::StandbyError),
+            StandbyAct::Nothing => {}
+        }
+    }
+}
+
+// ---- the app's side
+
+/// The real [`StandbyHost`].
+struct AppHost {
+    app: AppHandle,
+    /// Hands each [`Capture`] to the worker.
+    captures: mpsc::Sender<Capture>,
+    /// The id of the capture that listens now; 0: none.
+    current: Arc<AtomicU64>,
+    last_id: u64,
+}
+
+impl AppHost {
+    fn recorder(&self) -> Arc<AudioRecordingManager> {
+        Arc::clone(&self.app.state::<Arc<AudioRecordingManager>>())
+    }
+
+    fn model(&self) -> Arc<TranscriptionManager> {
+        Arc::clone(&self.app.state::<Arc<TranscriptionManager>>())
+    }
+}
+
+impl StandbyHost for AppHost {
+    /// There is no indicator yet, so standby refuses to start. Batch 2c: the
+    /// overlay pill and the tray state.
+    fn show_indicator(&mut self) -> bool {
+        false
+    }
+
+    fn hide_indicator(&mut self) {}
+
+    fn start_listening(&mut self) -> bool {
+        let config = voice_rules_file::config(&self.app);
+        let (segments, received) = mpsc::channel();
+        let blips = Arc::new(AtomicU64::new(0));
+        let capture = StandbyCapture {
+            config: segmenter_config(&config),
+            segments,
+            probe: Some(Arc::new(utils::foreground_window_id)),
+            blips: Arc::clone(&blips),
+        };
+        if self.recorder().start_standby(capture).is_err() {
+            self.log("microphone_failed");
+            return false;
+        }
+        self.model().set_standby_hold(true);
+        self.last_id += 1;
+        self.current.store(self.last_id, Ordering::SeqCst);
+        let listening = self.captures.send(Capture {
+            id: self.last_id,
+            segments: received,
+            blips,
+        });
+        if listening.is_err() {
+            // No worker: nothing may listen.
+            self.stop_listening();
+            self.release(true);
+            return false;
+        }
+        true
+    }
+
+    fn stop_listening(&mut self) {
+        self.current.store(0, Ordering::SeqCst);
+    }
+
+    fn release(&mut self, unload: bool) {
+        let recorder = self.recorder();
+        recorder.stop_standby();
+        let model = self.model();
+        model.set_standby_hold(false);
+        // A recording that just began needs the model; its end unloads it.
+        if unload && !recorder.is_recording() {
+            model.maybe_unload_immediately("standby");
+        }
+    }
+
+    fn is_listening(&mut self) -> bool {
+        self.recorder().standby_is_listening()
+    }
+
+    fn recording_has_microphone(&mut self) -> bool {
+        self.recorder().is_recording()
+    }
+
+    fn play(&mut self, sound: StandbySound) {
+        jarvis_exec::system_beep(match sound {
+            StandbySound::On => Beep::StandbyOn,
+            StandbySound::Off => Beep::StandbyOff,
+        });
+    }
+
+    fn log(&mut self, code: &'static str) {
+        standby_log(code, &[]);
+    }
+}
+
+/// The real [`WorkerHost`].
+struct AppWorker {
+    app: AppHandle,
+    run: u64,
+    current: Arc<AtomicU64>,
+    /// The last transcription failed and the log says so.
+    failing: bool,
+}
+
+impl AppWorker {
+    /// Says once that standby hears nothing for now. One line each time would
+    /// show when someone was talking.
+    fn failed(&mut self, code: &'static str) -> Option<String> {
+        if !self.failing {
+            standby_log(code, &[]);
+        }
+        self.failing = true;
+        None
+    }
+}
+
+impl WorkerHost for AppWorker {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn enabled(&self) -> bool {
+        is_enabled(&self.app)
+    }
+
+    fn jarvis_on(&self) -> bool {
+        get_settings(&self.app).jarvis_enabled
+    }
+
+    fn config(&self) -> Arc<Config> {
+        voice_rules_file::config(&self.app)
+    }
+
+    fn is_current(&self, capture: u64) -> bool {
+        // A recording takes the microphone before anyone is told.
+        self.current.load(Ordering::SeqCst) == capture
+            && !self
+                .app
+                .state::<Arc<AudioRecordingManager>>()
+                .is_recording()
+    }
+
+    fn transcribe(&mut self, samples: Vec<f32>) -> Option<String> {
+        let model = Arc::clone(&self.app.state::<Arc<TranscriptionManager>>());
+        if !model.is_model_loaded() {
+            // Unloaded by the user. Load it for next time, as a recording
+            // does; by then these words are too old.
+            model.initiate_model_load(!self.failing);
+            return self.failed("model_not_loaded");
+        }
+        match model.transcribe_discreet(samples) {
+            Ok(text) => {
+                self.failing = false;
+                Some(text)
+            }
+            Err(_) => self.failed("transcription_failed"),
+        }
+    }
+
+    fn start_session(&mut self) {
+        if let Some(coordinator) = self.app.try_state::<TranscriptionCoordinator>() {
+            coordinator.notify_voice_start();
+        }
+    }
+
+    fn pause(&mut self) {
+        STANDBY.with_run(self.run, |controller, host| {
+            controller.pause(PauseReason::Voice, host)
+        });
+    }
+
+    fn run(&mut self, action: Action, onset: Option<u64>) {
+        let app = self.app.clone();
+        // Input hops to the main thread; the worker does not wait for it.
+        let spawned = std::thread::Builder::new()
+            .name("jarvis".into())
+            .spawn(move || {
+                let guard = get_settings(&app).session_focus_guard && cfg!(target_os = "windows");
+                let focused = utils::foreground_window_id();
+                if session::command_allowed(action, guard, onset, focused) {
+                    let _ = jarvis_exec::run_from_standby(&app, action);
+                } else {
+                    jarvis_exec::refuse_in_standby("focus_changed");
+                }
+            });
+        if spawned.is_err() {
+            standby_log("command_thread_failed", &[]);
+        }
+    }
+
+    fn refuse(&mut self) {
+        jarvis_exec::refuse_in_standby(jarvis_exec::BlockReason::NotAllowed.code());
+    }
+
+    fn beep(&mut self, beep: Beep) {
+        jarvis_exec::system_beep(beep);
+    }
+
+    fn log(&mut self, code: &'static str, numbers: &[(&'static str, u64)]) {
+        standby_log(code, numbers);
+    }
+}
+
+/// The one place that reads the `standby_enabled` setting.
+fn is_enabled(app: &AppHandle) -> bool {
+    get_settings(app).standby_enabled
+}
+
+/// Turns standby on, if the setting says so: loads the model, then has the
+/// coordinator call [`ready`]. Returns at once.
+pub(crate) fn start(app: &AppHandle) {
+    if !is_enabled(app) {
+        return;
+    }
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("voice-standby-start".into())
+        .spawn(move || {
+            let model = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
+            if !get_settings(&app).selected_model.is_empty() {
+                model.initiate_model_load(true);
+                model.wait_for_model_load();
+            }
+            if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+                coordinator.notify_standby_ready();
+            }
+        });
+    if spawned.is_err() {
+        standby_log("refused reason=no_worker", &[]);
+    }
+}
+
+/// Starts the worker and turns the controller on. On the coordinator's thread;
+/// `busy`: something is recording or processing, so standby waits for its end.
+pub(crate) fn ready(app: &AppHandle, busy: bool) {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let mut slot = STANDBY.lock();
+    if slot.is_some() || !is_enabled(app) {
+        return;
+    }
+    let run = RUNS.fetch_add(1, Ordering::SeqCst) + 1;
+    let (captures, received) = mpsc::channel();
+    let current = Arc::new(AtomicU64::new(0));
+    let worker = AppWorker {
+        app: app.clone(),
+        run,
+        current: Arc::clone(&current),
+        failing: false,
+    };
+    let spawned = std::thread::Builder::new()
+        .name("voice-standby".into())
+        .spawn(move || run_worker(worker, received));
+    if spawned.is_err() {
+        standby_log("refused reason=no_worker", &[]);
+        return;
+    }
+    let mut host = AppHost {
+        app: app.clone(),
+        captures,
+        current,
+        last_id: 0,
+    };
+    let mut controller = StandbyController::new();
+    if busy {
+        controller.recording_started(Owner::Recording, &mut host);
+    }
+    let loaded = host.model().is_model_loaded();
+    controller.enable(&mut host, loaded);
+    // If it refused, dropping the host ends the worker.
+    if controller.state() != StandbyState::Off {
+        *slot = Some(Running {
+            run,
+            controller,
+            host: Box::new(host),
+        });
+    }
+}
+
+/// The worker's thread. However it ends, standby ends with it: an open
+/// microphone with nobody behind it is the one thing that must not happen.
+fn run_worker(mut host: AppWorker, captures: mpsc::Receiver<Capture>) {
+    let run = host.run;
+    let ended = discreetly(|| {
+        catch_unwind(AssertUnwindSafe(|| {
+            Worker::new().run(&captures, &mut host);
+        }))
+    });
+    if ended.is_err() {
+        standby_log("worker_crashed", &[]);
+    }
+    STANDBY.with_run(run, |controller, host| controller.disable(host));
+}
+
+/// Turns standby off now and releases the microphone and the model. Does not
+/// change the setting.
+pub(crate) fn stop() {
+    STANDBY.with(|controller, host| controller.disable(host));
+}
+
+/// The user pauses standby, from the tray.
+pub(crate) fn pause() {
+    STANDBY.with(|controller, host| controller.pause(PauseReason::Tray, host));
+}
+
+/// The user resumes standby, after a pause from the tray or by voice.
+pub(crate) fn resume() {
+    STANDBY.with(|controller, host| controller.resume(host));
+}
+
+/// Runs `change`, which reopens the microphone or refuses while it is in use,
+/// with standby's microphone closed. Standby is back when this returns. Not
+/// while the caller holds one of the recorder's locks.
+pub(crate) fn around_microphone_change<T>(change: impl FnOnce() -> T) -> T {
+    STANDBY.around_microphone_change(change)
 }
 
 // Every test is pure: no audio, no input and no sound.
@@ -1298,7 +1937,9 @@ mod tests {
         let mut controller = StandbyController::new();
         controller.enable(&mut *host.get(), true);
         host.get().calls.clear();
+        host.get().sounds.clear();
         let running = Running {
+            run: 1,
             controller,
             host: Box::new(host.clone()),
         };
@@ -1896,5 +2537,496 @@ mod tests {
         );
         assert_eq!(act, StandbyAct::StartSession);
         assert_eq!((stats.wakes, stats.transcribed), (1, 0));
+    }
+
+    // ---- the worker
+
+    const SECRET: &str = "xylophone";
+
+    /// What the worker did, in order; commands and tones as their debug text.
+    struct FakeApp {
+        now: Instant,
+        enabled: bool,
+        jarvis_on: bool,
+        config: Config,
+        current: u64,
+        /// What the next transcriptions return.
+        texts: std::collections::VecDeque<Option<String>>,
+        /// How long each takes.
+        transcription: Duration,
+        /// A hotkey takes the microphone during the next one.
+        taken_meanwhile: bool,
+        transcribed: usize,
+        did: Vec<String>,
+        log: Vec<String>,
+    }
+
+    impl FakeApp {
+        fn new() -> Self {
+            Self {
+                now: Instant::now(),
+                enabled: true,
+                jarvis_on: true,
+                config: Config::default(),
+                current: 1,
+                texts: Default::default(),
+                transcription: Duration::from_millis(300),
+                taken_meanwhile: false,
+                transcribed: 0,
+                did: Vec::new(),
+                log: Vec::new(),
+            }
+        }
+
+        fn did(&mut self) -> Vec<String> {
+            std::mem::take(&mut self.did)
+        }
+    }
+
+    impl WorkerHost for FakeApp {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn enabled(&self) -> bool {
+            self.enabled
+        }
+        fn jarvis_on(&self) -> bool {
+            self.jarvis_on
+        }
+        fn config(&self) -> Arc<Config> {
+            Arc::new(self.config.clone())
+        }
+        fn is_current(&self, capture: u64) -> bool {
+            self.current == capture
+        }
+        fn transcribe(&mut self, _: Vec<f32>) -> Option<String> {
+            self.transcribed += 1;
+            self.now += self.transcription;
+            if std::mem::take(&mut self.taken_meanwhile) {
+                self.current = 0;
+            }
+            self.texts.pop_front().expect("not expected to transcribe")
+        }
+        fn start_session(&mut self) {
+            self.did.push("session".into());
+        }
+        fn pause(&mut self) {
+            self.did.push("pause".into());
+            self.current = 0;
+        }
+        fn run(&mut self, action: Action, onset: Option<u64>) {
+            self.did.push(format!("{action:?} in {onset:?}"));
+        }
+        fn refuse(&mut self) {
+            self.did.push("refused".into());
+        }
+        fn beep(&mut self, beep: Beep) {
+            self.did.push(format!("{beep:?}"));
+        }
+        fn log(&mut self, code: &'static str, numbers: &[(&'static str, u64)]) {
+            self.log.push(standby_line(code, numbers));
+        }
+    }
+
+    /// One second of speech that ended at `end`.
+    fn speech(end: Instant) -> Segment {
+        Segment {
+            seq: 0,
+            samples: vec![0.1; 16_000],
+            onset: Some(7),
+            speech_start: end.checked_sub(Duration::from_secs(1)),
+            speech_end: Some(end),
+            cut: Some(Cut::Pause),
+        }
+    }
+
+    /// A worker listening to one capture, and the other end of it.
+    struct Rig {
+        worker: Worker,
+        app: FakeApp,
+        capture: Capture,
+        sink: mpsc::Sender<Segment>,
+        earlier: Earlier,
+    }
+
+    fn capture(id: u64) -> (mpsc::Sender<Segment>, Capture) {
+        let (sink, segments) = mpsc::channel();
+        let blips = Arc::new(AtomicU64::new(0));
+        (
+            sink,
+            Capture {
+                id,
+                segments,
+                blips,
+            },
+        )
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let (sink, capture) = capture(1);
+            Self {
+                worker: Worker::new(),
+                app: FakeApp::new(),
+                capture,
+                sink,
+                earlier: Earlier::default(),
+            }
+        }
+
+        fn hear(&mut self, segment: Segment) -> Vec<String> {
+            self.worker
+                .on_speech(segment, &self.capture, &mut self.earlier, &mut self.app);
+            self.app.did()
+        }
+
+        /// Someone says `text` in a second, after two seconds of silence; the
+        /// segment comes 800 ms after its end.
+        fn say(&mut self, text: &str) -> Vec<String> {
+            let end = self.app.now + Duration::from_secs(3);
+            self.app.now = end + Duration::from_millis(800);
+            self.app.texts = [Some(text.to_string())].into();
+            self.hear(speech(end))
+        }
+    }
+
+    #[test]
+    fn what_standby_does_with_each_phrase() {
+        let mut rig = Rig::new();
+        for (text, want) in [
+            ("Hey Jarvis.", "session"),
+            ("Jarvis, scroll down.", "Scroll { notches: 5 } in Some(7)"),
+            ("Jarvis, press page down.", "Press(PageDown) in Some(7)"),
+            ("Jarvis, close tab.", "refused"),
+            ("Jarvis, press enter.", "refused"),
+            ("Jarvis, send.", "StandbyError"),
+            ("Jarvis, open the door.", "StandbyError"),
+            ("Jarvis.", "Armed"),
+            ("Scroll down.", "Scroll { notches: 5 } in Some(7)"),
+        ] {
+            assert_eq!(rig.say(text), [want], "{text}");
+        }
+        for text in [
+            "Scroll down.",
+            "Stop listening.",
+            "Send.",
+            "I told Jarvis to scroll down.",
+            "",
+        ] {
+            assert!(rig.say(text).is_empty(), "{text}");
+        }
+        assert_eq!(rig.say("Jarvis, stop listening."), ["pause"]);
+        assert!(rig.app.log.is_empty(), "no line per utterance");
+    }
+
+    #[test]
+    fn with_jarvis_off_the_worker_only_starts_and_pauses() {
+        let mut rig = Rig::new();
+        rig.app.jarvis_on = false;
+        for text in [
+            "Jarvis.",
+            "Scroll down.",
+            "Jarvis scroll down.",
+            "Jarvis uh",
+        ] {
+            assert!(rig.say(text).is_empty(), "{text}");
+        }
+        assert_eq!(rig.say("Hey Jarvis."), ["session"]);
+        assert_eq!(rig.say("Jarvis, stop listening."), ["pause"]);
+    }
+
+    #[test]
+    fn an_edited_rules_file_counts_at_once() {
+        let mut rig = Rig::new();
+        assert_eq!(rig.say("Jarvis, close tab."), ["refused"]);
+        rig.app.config.standby_commands = vec![CommandId::CloseTab];
+        assert_eq!(rig.say("Jarvis, close tab."), ["CloseTab in Some(7)"]);
+    }
+
+    #[test]
+    fn an_arm_lasts_for_one_utterance_and_not_for_long() {
+        let mut rig = Rig::new();
+        assert_eq!(rig.say("Jarvis."), ["Armed"]);
+        // The worker's own tone, heard by the microphone, uses nothing up.
+        assert!(rig.say("").is_empty());
+        rig.app.now -= Duration::from_millis(3500);
+        assert_eq!(rig.say("Switch window."), ["SwitchWindow in Some(7)"]);
+        assert!(rig.say("Switch window.").is_empty(), "used up");
+
+        assert_eq!(rig.say("Jarvis."), ["Armed"]);
+        rig.app.now += Duration::from_secs(4);
+        assert!(rig.say("Switch window.").is_empty(), "too late");
+
+        // Not into the next capture, after a session or a dictation.
+        assert_eq!(rig.say("Jarvis."), ["Armed"]);
+        rig.earlier = Earlier::default();
+        assert!(rig.say("Switch window.").is_empty());
+    }
+
+    #[test]
+    fn only_the_newest_utterance_of_a_queue_is_transcribed() {
+        let mut rig = Rig::new();
+        let end = rig.app.now;
+        let at = |ms| end + Duration::from_millis(ms);
+        rig.sink.send(speech(at(1900))).unwrap();
+        rig.app.now = at(2700);
+        rig.app.texts = [Some("Hey Jarvis".to_string())].into();
+        assert_eq!(rig.hear(speech(at(0))), ["session"]);
+        assert_eq!(rig.app.transcribed, 1);
+        let stats = &rig.worker.stats;
+        assert_eq!((stats.segments, stats.skipped_stale), (2, 1));
+    }
+
+    #[test]
+    fn the_rest_of_long_speech_is_not_transcribed() {
+        let mut rig = Rig::new();
+        let t0 = rig.app.now;
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let long = Segment {
+            cut: Some(Cut::MaxLength),
+            samples: vec![0.1; 80_000],
+            ..speech(at(5_000))
+        };
+        rig.app.now = at(5_100);
+        assert!(rig.hear(long.clone()).is_empty());
+        // 300 ms later: the same sentence.
+        let rest = Segment {
+            speech_start: Some(at(5_300)),
+            ..speech(at(6_000))
+        };
+        rig.app.now = at(6_800);
+        assert!(rig.hear(rest.clone()).is_empty());
+        // An unknown gap after long speech counts as none.
+        rig.hear(long.clone());
+        let undated = Segment {
+            speech_start: None,
+            ..rest.clone()
+        };
+        assert!(rig.hear(undated).is_empty());
+        assert_eq!(rig.app.transcribed, 0);
+        assert_eq!(rig.worker.stats.skipped_long, 4);
+        // A pause of more than 800 ms makes it new.
+        rig.hear(long);
+        rig.app.texts = [Some("Hey Jarvis".to_string())].into();
+        let wake = Segment {
+            speech_start: Some(at(5_900)),
+            ..speech(at(6_600))
+        };
+        rig.app.now = at(7_400);
+        assert_eq!(rig.hear(wake), ["session"]);
+    }
+
+    #[test]
+    fn old_speech_is_dropped_before_and_after_transcribing() {
+        let mut rig = Rig::new();
+        let t0 = rig.app.now;
+        rig.app.now = t0 + Duration::from_millis(2100);
+        assert!(rig.hear(speech(t0)).is_empty());
+        assert_eq!(rig.app.transcribed, 0);
+        // The model was busy with a file for a while.
+        rig.app.transcription = Duration::from_secs(5);
+        assert!(rig.say("Jarvis, scroll down.").is_empty());
+        assert_eq!(rig.app.transcribed, 1);
+    }
+
+    #[test]
+    fn nothing_heard_before_a_takeover_is_acted_on() {
+        let mut rig = Rig::new();
+        rig.app.taken_meanwhile = true;
+        assert!(
+            rig.say("Hey Jarvis.").is_empty(),
+            "taken while transcribing"
+        );
+        assert!(rig.say("Hey Jarvis.").is_empty(), "taken before");
+        assert_eq!(rig.app.transcribed, 1);
+    }
+
+    #[test]
+    fn the_rate_limit_and_its_backoff_hold_in_the_worker() {
+        let mut rig = Rig::new();
+        let t0 = rig.app.now;
+        rig.app.transcription = Duration::ZERO;
+        // Utterances that all come at `s` seconds; how many were transcribed.
+        let burst = |rig: &mut Rig, s: u64| {
+            let before = rig.app.transcribed;
+            rig.app.now = t0 + Duration::from_secs(s);
+            for _ in 0..30 {
+                rig.app.texts = [Some("nothing for you".to_string())].into();
+                rig.hear(speech(rig.app.now));
+            }
+            rig.app.transcribed - before
+        };
+        assert_eq!(burst(&mut rig, 0), 20);
+        assert_eq!(burst(&mut rig, 59), 0, "backing off");
+        assert_eq!(burst(&mut rig, 60), 20);
+        assert_eq!(burst(&mut rig, 60 + 119), 0, "twice as long");
+        assert_eq!(burst(&mut rig, 60 + 120), 20);
+        assert_eq!(rig.worker.stats.rate_limited, 10 + 30 + 10 + 30 + 10);
+        // Even a wake phrase waits for the end of the backoff.
+        assert!(rig.say("Hey Jarvis.").is_empty());
+        rig.app.now = t0 + Duration::from_secs(180 + 240);
+        assert_eq!(rig.say("Hey Jarvis."), ["session"]);
+    }
+
+    /// Sends the captures through [`Worker::run`], which returns when there
+    /// will be no more.
+    fn run_through(app: &mut FakeApp, captures: Vec<Capture>) -> Worker {
+        let (send, received) = mpsc::channel();
+        for capture in captures {
+            send.send(capture).unwrap();
+        }
+        drop(send);
+        let mut worker = Worker::new();
+        worker.run(&received, app);
+        worker
+    }
+
+    #[test]
+    fn the_worker_goes_from_one_capture_to_the_next() {
+        let mut app = FakeApp::new();
+        app.current = 2;
+        app.texts = [Some("Hey Jarvis".to_string())].into();
+        let (old_sink, old) = capture(1);
+        let (sink, new) = capture(2);
+        old.blips.store(2, Ordering::Relaxed);
+        new.blips.store(3, Ordering::Relaxed);
+        old_sink.send(speech(app.now)).unwrap();
+        sink.send(speech(app.now)).unwrap();
+        drop((old_sink, sink));
+        let worker = run_through(&mut app, vec![old, new]);
+        assert_eq!(app.did(), ["session"], "only the current one counts");
+        assert_eq!(worker.stats.blips, 5, "what the sink dropped");
+    }
+
+    #[test]
+    fn turning_the_setting_off_stops_the_worker() {
+        let mut app = FakeApp::new();
+        app.enabled = false;
+        let (sink, one) = capture(1);
+        sink.send(speech(app.now)).unwrap();
+        let (send, received) = mpsc::channel();
+        send.send(one).unwrap();
+        // Returns although both channels stay open.
+        Worker::new().run(&received, &mut app);
+        assert!(app.did().is_empty());
+        assert_eq!(app.transcribed, 0);
+    }
+
+    // ---- privacy of the worker
+
+    #[test]
+    fn the_worker_leaves_no_trace_of_the_words() {
+        let mut app = FakeApp::new();
+        let t0 = app.now;
+        let texts = [
+            format!("{SECRET} is what I told them"),
+            format!("Jarvis {SECRET}"),
+            format!("Jarvis scroll down {SECRET}"),
+            format!("Hey Jarvis my {SECRET} is a very long story indeed"),
+            format!("Jarvis stop listening {SECRET}"),
+            SECRET.repeat(300),
+        ];
+        let (sink, one) = capture(1);
+        app.texts = texts.iter().cloned().map(Some).collect();
+        let (send, received) = mpsc::channel();
+        send.send(one).unwrap();
+        let mut worker = Worker::new();
+        worker.stats.log_if_due(t0, |_, _| panic!("not due"));
+        {
+            let one = received.recv().unwrap();
+            let mut earlier = Earlier::default();
+            for _ in &texts {
+                let now = app.now;
+                worker.on_speech(speech(now), &one, &mut earlier, &mut app);
+            }
+        }
+        drop((sink, send));
+        assert!(app.texts.is_empty(), "every text was heard");
+        app.now = t0 + STATS_EVERY;
+        worker.run(&received, &mut app);
+        let trace = format!("{:?} {:?}", app.did, app.log);
+        assert!(!trace.to_lowercase().contains(SECRET), "{trace}");
+        assert_eq!(app.did, vec!["StandbyError"; 3]);
+        assert_eq!(
+            app.log,
+            [
+                "standby stats segments=6 blips=0 skipped_long=0 skipped_stale=0 rate_limited=0 \
+                 transcribed=6 wakes=0 commands=0 unmatched=3"
+            ]
+        );
+    }
+
+    /// The code that hears speech in standby must not be able to keep it.
+    #[test]
+    fn standby_has_nothing_to_store_or_send_words_with() {
+        let source = include_str!("standby.rs");
+        let source = source.split("\nmod tests {").next().unwrap();
+        for banned in [
+            "HistoryManager",
+            "deliver_capture",
+            "save_wav",
+            "std::fs",
+            "File::",
+            "transcription_hook",
+            "post_process",
+            ".emit(",
+            "notices::",
+            "println!",
+            "redact_text",
+            ".transcribe_recording(",
+        ] {
+            assert!(!source.contains(banned), "{banned}");
+        }
+        assert_eq!(source.matches("log::").count(), 1, "only standby_log logs");
+    }
+
+    #[test]
+    fn a_crash_on_the_worker_prints_no_words_and_the_mark_ends_with_it() {
+        assert!(!is_discreet());
+        let crashed = discreetly(|| {
+            assert!(is_discreet());
+            catch_unwind(|| discreetly(|| panic!("{SECRET}")))
+        });
+        assert!(crashed.is_err());
+        assert!(!is_discreet(), "only for that work");
+        let elsewhere = discreetly(|| std::thread::spawn(is_discreet).join().unwrap());
+        assert!(!elsewhere, "only on that thread");
+    }
+
+    #[test]
+    fn a_microphone_setting_changes_with_standby_closed() {
+        let (slot, host) = running();
+        let answer = slot.around_microphone_change(|| {
+            assert!(!host.get().open && !host.get().shown);
+            42
+        });
+        assert_eq!(answer, 42);
+        assert!(host.get().open && host.get().shown, "back again");
+        assert!(host.get().sounds.is_empty());
+        assert_eq!(host.get().released, [false], "the model stays");
+
+        // The new microphone does not open: paused, not deaf.
+        slot.around_microphone_change(|| host.get().no_microphone = true);
+        assert_eq!(host.get().sounds(), [StandbySound::Off]);
+        slot.with(|c, _| assert_eq!(c.state(), paused(&[MicError])));
+
+        // During a dictation, and paused, standby has nothing to close.
+        let (slot, host) = running();
+        slot.start_result(true, false);
+        host.get().calls.clear();
+        slot.around_microphone_change(|| ());
+        assert!(host.get().calls.is_empty());
+
+        // Off: just the change, without holding anything up.
+        let off = Slot(Mutex::new(None));
+        off.around_microphone_change(|| assert!(off.0.try_lock().is_ok()));
+    }
+
+    #[test]
+    fn an_old_worker_cannot_turn_off_a_new_standby() {
+        let (slot, _) = running();
+        slot.with_run(99, |_, _| panic!("another run"));
+        slot.with_run(1, |c, host| c.disable(host));
+        assert!(slot.0.lock().unwrap().is_none());
     }
 }

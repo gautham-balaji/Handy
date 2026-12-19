@@ -228,6 +228,9 @@ enum Command {
     },
     /// handy-voice: standby heard a start phrase ("Hey Jarvis").
     VoiceStart,
+    /// handy-voice: the model is loaded, so standby can turn on. On this
+    /// thread, which knows whether anything is recording.
+    StandbyReady,
 }
 
 /// Decide whether a key-up should be deferred (so auto-repeat can cancel it)
@@ -716,6 +719,7 @@ impl TranscriptionCoordinator {
                                 run_effect(&app, &mut state, effect);
                             }
                         }
+                        Command::StandbyReady => standby::ready(&app, !state.is_settled()),
                         Command::VoiceStart => {
                             if let Some(effect) = state.on_voice_start(Instant::now()) {
                                 run_effect(&app, &mut state, effect);
@@ -819,6 +823,13 @@ impl TranscriptionCoordinator {
     /// heard in standby.
     pub fn notify_voice_start(&self) {
         if self.tx.send(Command::VoiceStart).is_err() {
+            warn!("Transcription coordinator channel closed");
+        }
+    }
+
+    /// handy-voice: standby's model is loaded.
+    pub fn notify_standby_ready(&self) {
+        if self.tx.send(Command::StandbyReady).is_err() {
             warn!("Transcription coordinator channel closed");
         }
     }

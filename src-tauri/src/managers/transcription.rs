@@ -19,6 +19,7 @@ use crate::overlay;
 use crate::settings::{
     get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
 };
+use crate::standby;
 use anyhow::Result;
 use chunked::{ChunkSetup, ChunkedDecode};
 use live::LiveSession;
@@ -808,7 +809,6 @@ impl TranscriptionManager {
     /// listens. Whoever clears it then calls `maybe_unload_immediately`,
     /// because the watcher skips that setting. An unload the user asks for is
     /// never held back.
-    #[allow(dead_code)] // wired in batch 2b
     pub fn set_standby_hold(&self, hold: bool) {
         self.standby_hold.store(hold, Ordering::Release);
     }
@@ -1001,6 +1001,18 @@ impl TranscriptionManager {
         self.engine.cancel();
     }
 
+    /// handy-voice: waits out a model load in progress. Whether a model is
+    /// loaded then.
+    pub fn wait_for_model_load(&self) -> bool {
+        {
+            let mut is_loading = self.is_loading.lock().unwrap();
+            while *is_loading {
+                is_loading = self.loading_condvar.wait(is_loading).unwrap();
+            }
+        }
+        self.is_model_loaded()
+    }
+
     /// Emit a working-phase event to the streaming overlay (spinner + label).
     pub fn emit_stream_working(&self, kind: StreamWorkKind) {
         let _ = StreamPhaseEvent {
@@ -1031,9 +1043,12 @@ impl TranscriptionManager {
     /// standby is English only, so no language is ever detected.
     ///
     /// Waits out a model load in progress; without a loaded model it is an
-    /// error.
-    #[allow(dead_code)] // wired in batch 2b
+    /// error. A crash on the way does not print the words either.
     pub fn transcribe_discreet(&self, audio: Vec<f32>) -> Result<String> {
+        standby::discreetly(|| self.run_discreet(audio))
+    }
+
+    fn run_discreet(&self, audio: Vec<f32>) -> Result<String> {
         if audio.is_empty() {
             return Ok(String::new());
         }
@@ -1951,11 +1966,21 @@ where
         Err(payload) => {
             error!(
                 "Optional transcription text post-processing panicked: {}; using the raw transcription",
-                panic_payload_message(payload.as_ref())
+                text_panic_reason(payload.as_ref())
             );
             fallback
         }
     }
+}
+
+/// What the log says about a crash while cleaning up text. The message of a
+/// slicing error quotes the text, so for words heard in standby (handy-voice)
+/// it is withheld.
+fn text_panic_reason(payload: &(dyn std::any::Any + Send)) -> String {
+    if standby::is_discreet() {
+        return "(details withheld in standby)".to_string();
+    }
+    panic_payload_message(payload)
 }
 
 /// Decide a transcribe-cpp run's task + translation target from settings.
@@ -2643,6 +2668,35 @@ mod tests {
     }
 
     // handy-voice standby.
+
+    #[test]
+    fn a_text_cleanup_crash_in_standby_does_not_quote_the_words() {
+        let words = "naïve sentinel words".to_string();
+        // Slicing inside a character is the crash that quotes its text.
+        let crash = || {
+            catch_unwind(AssertUnwindSafe(|| {
+                fail_open_text_transform(words.clone(), |text| text[..3].to_string())
+            }))
+            .expect("the crash is caught")
+        };
+        let payload = || {
+            let text = words.clone();
+            catch_unwind(move || text[..3].len()).expect_err("it crashes")
+        };
+        let (kept, payload) = standby::discreetly(|| {
+            let payload = payload();
+            let reason = text_panic_reason(payload.as_ref());
+            assert!(!reason.contains("sentinel"), "{reason}");
+            (crash(), payload)
+        });
+        assert_eq!(kept, words, "standby still gets the raw words");
+        // The same crash in dictation is logged as before.
+        assert!(text_panic_reason(payload.as_ref()).contains("sentinel"));
+        assert_eq!(
+            text_panic_reason(payload.as_ref()),
+            panic_payload_message(payload.as_ref())
+        );
+    }
 
     #[test]
     fn standby_holds_the_model_and_changes_nothing_when_off() {

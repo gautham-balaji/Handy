@@ -11,6 +11,7 @@ use crate::helpers::clamshell;
 use crate::managers::transcription::StreamRouter;
 use crate::notices::NoticeCode;
 use crate::settings::{get_settings, write_settings, AppSettings, VadBackend};
+use crate::standby;
 use crate::utils;
 use handy_recorder::{Channels, EndReason, ErrorKind, Recorder, RecorderConfig, StartError};
 use log::{debug, error, info, trace, warn};
@@ -1416,7 +1417,6 @@ impl AudioRecordingManager {
     /// once its words are delivered.
     ///
     /// Never mutes the system, and [`Self::is_recording`] stays false.
-    #[allow(dead_code)] // wired in batch 2b
     pub fn start_standby(&self, capture: StandbyCapture) -> Result<(), anyhow::Error> {
         let mut state = self.state.lock().unwrap();
         if state.check_start() != StartCheck::Free {
@@ -1444,7 +1444,6 @@ impl AudioRecordingManager {
     /// microphone, unless the user keeps it always on. During a recording,
     /// the recording closes it when it ends. Harmless when standby is not
     /// active. Not for a takeover, after which standby comes back.
-    #[allow(dead_code)] // wired in batch 2b
     pub fn stop_standby(&self) {
         let mut state = self.state.lock().unwrap();
         if !self.standby_active.swap(false, Ordering::AcqRel) {
@@ -1457,6 +1456,11 @@ impl AudioRecordingManager {
             self.close_generation.fetch_add(1, Ordering::SeqCst);
             self.close_stream_unless_always_on();
         }
+    }
+
+    /// Whether standby's capture has the microphone right now.
+    pub fn standby_is_listening(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), RecordingState::Standby)
     }
 
     /// Stops the capture standby runs and returns what it had heard since its
@@ -1485,6 +1489,10 @@ impl AudioRecordingManager {
     /// detector's chunk size before reporting success. A failed reopen restores
     /// the previous detector so the persisted setting can remain unchanged.
     pub fn update_vad_backend(&self, backend: VadBackend) -> Result<(), anyhow::Error> {
+        standby::around_microphone_change(|| self.change_vad_backend(backend))
+    }
+
+    fn change_vad_backend(&self, backend: VadBackend) -> Result<(), anyhow::Error> {
         let state = self.state.lock().unwrap();
         if !matches!(*state, RecordingState::Idle) {
             return Err(anyhow::anyhow!(
@@ -1525,6 +1533,10 @@ impl AudioRecordingManager {
     }
 
     pub fn update_selected_device(&self) -> Result<(), anyhow::Error> {
+        standby::around_microphone_change(|| self.change_selected_device())
+    }
+
+    fn change_selected_device(&self) -> Result<(), anyhow::Error> {
         // Device settings changed; re-enumerate the device and restart capture.
         self.invalidate_device_cache();
         let was_open = *self.is_open.lock().unwrap();
@@ -1540,6 +1552,10 @@ impl AudioRecordingManager {
         &self,
         selected_channel: Option<u16>,
     ) -> Result<(), anyhow::Error> {
+        standby::around_microphone_change(|| self.change_selected_channel(selected_channel))
+    }
+
+    fn change_selected_channel(&self, selected_channel: Option<u16>) -> Result<(), anyhow::Error> {
         // Serialize against recording start/stop. Restarting an active capture
         // would discard its samples and leave the manager's recording state out
         // of sync with the new recorder.
@@ -1571,6 +1587,10 @@ impl AudioRecordingManager {
 
     /// Takes effect on the next open, so a warm stream is reopened.
     pub fn update_airpods_mode(&self, enabled: bool) -> Result<(), anyhow::Error> {
+        standby::around_microphone_change(|| self.change_airpods_mode(enabled))
+    }
+
+    fn change_airpods_mode(&self, enabled: bool) -> Result<(), anyhow::Error> {
         let state = self.state.lock().unwrap();
         if !matches!(*state, RecordingState::Idle) {
             return Err(anyhow::anyhow!(

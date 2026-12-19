@@ -407,6 +407,8 @@ pub(crate) enum BlockReason {
     RateLimited,
     ModifiersHeld,
     Elevated,
+    /// Said in standby, and not in the standby safe set.
+    NotAllowed,
 }
 
 impl BlockReason {
@@ -415,6 +417,7 @@ impl BlockReason {
             BlockReason::RateLimited => "rate_limited",
             BlockReason::ModifiersHeld => "modifiers_held",
             BlockReason::Elevated => "elevated",
+            BlockReason::NotAllowed => "not_allowed",
         }
     }
 }
@@ -479,6 +482,48 @@ fn preflight(
     Ok(())
 }
 
+/// Who asked for an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A dictation or a session.
+    Dictation,
+    /// Standby, where nobody is dictating (standby note 6.3).
+    Standby,
+}
+
+impl Origin {
+    /// A command from standby is counted apart: the end of a session, which
+    /// resets the other counts, must not free it.
+    fn limiter(self) -> &'static Mutex<RateLimiter> {
+        match self {
+            Origin::Dictation => &LIMITER,
+            Origin::Standby => &STANDBY_LIMITER,
+        }
+    }
+
+    fn error_beep(self) -> Beep {
+        match self {
+            Origin::Dictation => Beep::Error,
+            Origin::Standby => Beep::StandbyError,
+        }
+    }
+
+    /// [`preflight`], after the standby safe set for a command from standby.
+    fn preflight(
+        self,
+        action: Action,
+        checks: &mut dyn Checks,
+        limiter: &mut RateLimiter,
+        config: &Config,
+        now: Instant,
+    ) -> Result<(), BlockReason> {
+        if self == Origin::Standby && !crate::standby::allowed_in_standby(action, config) {
+            return Err(BlockReason::NotAllowed);
+        }
+        preflight(action, checks, limiter, &config.jarvis_rate_limit, now)
+    }
+}
+
 /// What [`run`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ActionOutcome {
@@ -488,6 +533,8 @@ pub(crate) enum ActionOutcome {
 }
 
 static LIMITER: Mutex<RateLimiter> = Mutex::new(RateLimiter::new());
+/// The counts of commands run from standby. Never reset.
+static STANDBY_LIMITER: Mutex<RateLimiter> = Mutex::new(RateLimiter::new());
 
 /// Forgets the command counts, when a session ends (section 5.5).
 pub(crate) fn reset_rate_limit() {
@@ -561,14 +608,33 @@ pub(crate) fn ignore_hotkeys_until_ms() -> u64 {
 /// error beep when the action is blocked or fails. Call from a worker
 /// thread, never the main thread.
 pub(crate) fn run(app: &AppHandle, action: Action) -> ActionOutcome {
-    let limits = crate::voice_rules_file::config(app).jarvis_rate_limit;
+    run_for(Origin::Dictation, app, action)
+}
+
+/// [`run`] for a command heard in standby: only one in the standby safe set,
+/// with the standby error tone.
+pub(crate) fn run_from_standby(app: &AppHandle, action: Action) -> ActionOutcome {
+    run_for(Origin::Standby, app, action)
+}
+
+/// A command standby heard and will not run: the code and the error tone.
+pub(crate) fn refuse_in_standby(code: &'static str) {
+    log::debug!("jarvis blocked reason={code}");
+    system_beep(Beep::StandbyError);
+}
+
+fn run_for(origin: Origin, app: &AppHandle, action: Action) -> ActionOutcome {
+    let config = crate::voice_rules_file::config(app);
     let checked = {
-        let mut limiter = LIMITER.lock().unwrap_or_else(PoisonError::into_inner);
-        preflight(
+        let mut limiter = origin
+            .limiter()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        origin.preflight(
             action,
             &mut SystemChecks,
             &mut limiter,
-            &limits,
+            &config,
             Instant::now(),
         )
     };
@@ -578,7 +644,7 @@ pub(crate) fn run(app: &AppHandle, action: Action) -> ActionOutcome {
             action_code(action),
             reason.code()
         );
-        system_beep(Beep::Error);
+        system_beep(origin.error_beep());
         return ActionOutcome::Blocked(reason);
     }
     let result = crate::clipboard::with_input(app, move |enigo| {
@@ -596,7 +662,7 @@ pub(crate) fn run(app: &AppHandle, action: Action) -> ActionOutcome {
         }
         Err(e) => {
             log::warn!("jarvis action={} result=failed: {e}", action_code(action));
-            system_beep(Beep::Error);
+            system_beep(origin.error_beep());
             ActionOutcome::Failed(e)
         }
     }
@@ -636,12 +702,26 @@ pub(crate) enum Beep {
     /// confirmation (v1.2).
     #[allow(dead_code)] // the v1.2 confirmation; not used in v1
     Confirm,
+    /// A rising chirp: standby listens (again).
+    StandbyOn,
+    /// A falling chirp: standby stopped listening.
+    StandbyOff,
+    /// A low tone: standby heard a command it cannot or may not run.
+    StandbyError,
 }
 
 /// The arm tone. Some sound schemes give "Default Beep" no sound, so the arm
 /// beep is a tone instead, whatever the scheme says.
 const ARM_TONE_HZ: u32 = 880;
 const ARM_TONE_MS: u32 = 250; // 90 ms was inaudible: a waking audio device clips the start
+
+/// The standby tones (standby note 1.5), each at least 200 ms in all for the
+/// same reason.
+const CHIRP_LOW_HZ: u32 = 523;
+const CHIRP_HIGH_HZ: u32 = 784;
+const CHIRP_PART_MS: u32 = 150;
+const STANDBY_ERROR_HZ: u32 = 330;
+const STANDBY_ERROR_MS: u32 = 400;
 
 /// What a `Beep` sounds like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,6 +734,11 @@ enum BeepSound {
         hz: u32,
         ms: u32,
     },
+    /// Two such tones in a row, each `part_ms` long.
+    Chirp {
+        hz: [u32; 2],
+        part_ms: u32,
+    },
 }
 
 fn beep_sound(kind: Beep) -> BeepSound {
@@ -664,6 +749,18 @@ fn beep_sound(kind: Beep) -> BeepSound {
             ms: ARM_TONE_MS,
         },
         Beep::Confirm => BeepSound::Asterisk,
+        Beep::StandbyOn => BeepSound::Chirp {
+            hz: [CHIRP_LOW_HZ, CHIRP_HIGH_HZ],
+            part_ms: CHIRP_PART_MS,
+        },
+        Beep::StandbyOff => BeepSound::Chirp {
+            hz: [CHIRP_HIGH_HZ, CHIRP_LOW_HZ],
+            part_ms: CHIRP_PART_MS,
+        },
+        Beep::StandbyError => BeepSound::Tone {
+            hz: STANDBY_ERROR_HZ,
+            ms: STANDBY_ERROR_MS,
+        },
     }
 }
 
@@ -673,27 +770,13 @@ fn beep_sound(kind: Beep) -> BeepSound {
 pub(crate) fn system_beep(kind: Beep) {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::System::Diagnostics::Debug::{Beep as Tone, MessageBeep};
+        use windows::Win32::System::Diagnostics::Debug::MessageBeep;
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONHAND};
         let style = match beep_sound(kind) {
             BeepSound::CriticalStop => MB_ICONHAND,
             BeepSound::Asterisk => MB_ICONASTERISK,
-            BeepSound::Tone { hz, ms } => {
-                // Win32 `Beep` blocks for the tone's length, so it gets its
-                // own short thread instead of holding up the caller.
-                let spawned = std::thread::Builder::new()
-                    .name("jarvis-beep".into())
-                    .spawn(move || {
-                        // SAFETY: Beep takes two integers and returns.
-                        if let Err(e) = unsafe { Tone(hz, ms) } {
-                            log::debug!("Beep failed: {e}");
-                        }
-                    });
-                if let Err(e) = spawned {
-                    log::debug!("beep thread failed to start: {e}");
-                }
-                return;
-            }
+            BeepSound::Tone { hz, ms } => return play_tones(vec![hz], ms),
+            BeepSound::Chirp { hz, part_ms } => return play_tones(hz.to_vec(), part_ms),
         };
         // SAFETY: MessageBeep only queues a system sound and returns.
         if let Err(e) = unsafe { MessageBeep(style) } {
@@ -703,6 +786,27 @@ pub(crate) fn system_beep(kind: Beep) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = beep_sound(kind);
+    }
+}
+
+/// Plays tones of `ms` each, one after the other. Win32 `Beep` blocks for the
+/// tone's length, so they get their own short thread instead of holding up
+/// the caller.
+#[cfg(target_os = "windows")]
+fn play_tones(hz: Vec<u32>, ms: u32) {
+    use windows::Win32::System::Diagnostics::Debug::Beep as Tone;
+    let spawned = std::thread::Builder::new()
+        .name("jarvis-beep".into())
+        .spawn(move || {
+            for hz in hz {
+                // SAFETY: Beep takes two integers and returns.
+                if let Err(e) = unsafe { Tone(hz, ms) } {
+                    log::debug!("Beep failed: {e}");
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        log::debug!("beep thread failed to start: {e}");
     }
 }
 
@@ -1219,6 +1323,92 @@ mod tests {
         assert_eq!(BlockReason::Elevated.code(), "elevated");
         assert_eq!(action_code(Action::Press(KeyId::Enter)), "press");
         assert_eq!(action_code(Action::Scroll { notches: -2 }), "scroll");
+    }
+
+    // Commands from standby.
+
+    #[test]
+    fn standby_runs_only_its_safe_set() {
+        let config = Config::default();
+        let now = Instant::now();
+        let check = |origin: Origin, action, c: &mut FakeChecks| {
+            origin.preflight(action, c, &mut RateLimiter::new(), &config, now)
+        };
+        for action in [
+            Action::NewTab,
+            Action::CloseTab,
+            Action::Press(KeyId::Enter),
+            Action::Press(KeyId::Escape),
+            Action::Press(KeyId::Backspace),
+        ] {
+            let mut c = FakeChecks::default();
+            assert_eq!(
+                check(Origin::Standby, action, &mut c),
+                Err(BlockReason::NotAllowed)
+            );
+            assert!(c.asked.is_empty(), "refused before anything else");
+            assert_eq!(check(Origin::Dictation, action, &mut c), Ok(()));
+        }
+        for action in [
+            Action::Scroll { notches: 5 },
+            Action::SwitchWindow,
+            Action::Press(KeyId::PageDown),
+            Action::Stop,
+        ] {
+            assert_eq!(
+                check(Origin::Standby, action, &mut FakeChecks::default()),
+                Ok(())
+            );
+        }
+        // The other checks still apply to what is allowed.
+        let mut elevated = FakeChecks {
+            foreground_elevated: true,
+            ..FakeChecks::default()
+        };
+        assert_eq!(
+            check(Origin::Standby, Action::SwitchWindow, &mut elevated),
+            Err(BlockReason::Elevated)
+        );
+        assert_eq!(BlockReason::NotAllowed.code(), "not_allowed");
+    }
+
+    #[test]
+    fn the_end_of_a_session_does_not_free_standby_commands() {
+        let limits = limits();
+        let now = Instant::now();
+        let standby = || {
+            let mut limiter = Origin::Standby.limiter().lock().unwrap();
+            limiter.allow(Action::SwitchWindow, now, &limits)
+        };
+        // No other test touches these counts.
+        while standby() {}
+        reset_rate_limit();
+        assert!(!standby());
+    }
+
+    #[test]
+    fn every_standby_tone_is_long_enough_to_hear() {
+        let length = |beep| match beep_sound(beep) {
+            BeepSound::Tone { ms, .. } => ms,
+            BeepSound::Chirp { hz, part_ms } => part_ms * hz.len() as u32,
+            sound => panic!("depends on the sound scheme: {sound:?}"),
+        };
+        for beep in [
+            Beep::Armed,
+            Beep::StandbyOn,
+            Beep::StandbyOff,
+            Beep::StandbyError,
+        ] {
+            assert!(length(beep) >= 200, "{beep:?}");
+        }
+        let chirp = |beep| match beep_sound(beep) {
+            BeepSound::Chirp { hz, .. } => hz,
+            sound => panic!("not a chirp: {sound:?}"),
+        };
+        assert_eq!(chirp(Beep::StandbyOn), [523, 784], "rising");
+        assert_eq!(chirp(Beep::StandbyOff), [784, 523], "falling");
+        assert_eq!(Origin::Standby.error_beep(), Beep::StandbyError);
+        assert_eq!(Origin::Dictation.error_beep(), Beep::Error);
     }
 
     /// The arm beep is a short tone, not "Default Beep", which some sound

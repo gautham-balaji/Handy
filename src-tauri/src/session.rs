@@ -85,7 +85,12 @@ fn focus_allows_paste(guard: bool, at_onset: Option<u64>, now: Option<u64>) -> b
 /// paste, since they act on the focused window. Scrolling goes to the window
 /// under the mouse and switching windows is meant to change focus, so those
 /// (and "Jarvis stop") always run.
-fn command_allowed(action: Action, guard: bool, at_onset: Option<u64>, now: Option<u64>) -> bool {
+pub(crate) fn command_allowed(
+    action: Action,
+    guard: bool,
+    at_onset: Option<u64>,
+    now: Option<u64>,
+) -> bool {
     match action {
         Action::Scroll { .. } | Action::SwitchWindow | Action::Stop => true,
         Action::Press(_) | Action::NewTab | Action::CloseTab => {
