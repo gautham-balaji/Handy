@@ -100,7 +100,7 @@ of the next utterance. In a session a pause after "Jarvis" therefore still works
 
 **Beeps.** Both play even when Handy's audio feedback is off.
 
-- The **arm beep** is a short tone (880 Hz, 90 ms) that does not depend on your Windows sound scheme.
+- The **arm beep** is a short tone (880 Hz, 250 ms) that does not depend on your Windows sound scheme.
 - The **error beep** is the Windows "Critical Stop" sound: a command was swallowed, blocked or rate-limited.
   With the "No sounds" scheme it is silent.
 

@@ -641,7 +641,7 @@ pub(crate) enum Beep {
 /// The arm tone. Some sound schemes give "Default Beep" no sound, so the arm
 /// beep is a tone instead, whatever the scheme says.
 const ARM_TONE_HZ: u32 = 880;
-const ARM_TONE_MS: u32 = 90;
+const ARM_TONE_MS: u32 = 250; // 90 ms was inaudible: a waking audio device clips the start
 
 /// What a `Beep` sounds like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1230,7 +1230,7 @@ mod tests {
             panic!("the arm beep must be a tone");
         };
         assert_eq!(hz, 880);
-        assert!((80..=100).contains(&ms), "{ms} ms");
+        assert!(ms >= 200, "{ms} ms is too short to hear");
         assert_eq!(beep_sound(Beep::Error), BeepSound::CriticalStop);
         assert_eq!(beep_sound(Beep::Confirm), BeepSound::Asterisk);
     }

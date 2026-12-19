@@ -1,7 +1,7 @@
 # Design: "Jarvis" voice commands
 
 Status: final design, owner decisions recorded (see [Decisions](#decisions)); no code yet. Based on branch
-`voice-layer` at `143230f2` (Handy v0.10.3 main plus the voice layer). Citations are `file:line` in this fork:
+`voice-layer` before any Jarvis code (Handy v0.10.3 main plus the voice layer). Citations are `file:line` in this fork:
 `src-tauri/src/...` for the app and `voice/rules-engine/src/lib.rs` for the engine. Anything marked
 **Assumption** must be checked during implementation.
 
@@ -460,7 +460,8 @@ None needs a new asset, and all play even when Handy's audio feedback is off.
 
 - `Beep::Error` is the system sound `MB_ICONHAND` ("Critical Stop") through `MessageBeep`: swallowed, blocked,
   rate-limited or cancelled.
-- `Beep::Armed` is a short tone, 880 Hz for 90 ms, through Win32 `Beep`: the wake phrase alone.
+- `Beep::Armed` is a short tone, 880 Hz for 250 ms, through Win32 `Beep`: the wake phrase alone. At 90 ms it was
+  inaudible on the owner's laptop, because the audio device clips the start of a sound while it wakes.
 - `Beep::Confirm` is the system sound `MB_ICONASTERISK` ("Asterisk") through `MessageBeep`, for v1.2.
 
 **Why the arm beep is a tone.** It first used `MB_OK` ("Default Beep"). In the manual test that sound was
