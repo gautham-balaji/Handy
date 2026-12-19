@@ -138,15 +138,14 @@ laptop clips the start of a sound while the audio device wakes: a 90 ms Win32 `B
 
 | Sound                | Proposed                                             | Length     | Today                                                                      |
 | -------------------- | ---------------------------------------------------- | ---------- | -------------------------------------------------------------------------- |
-| Arm                  | 880 Hz, steady                                       | 250 ms     | 880 Hz for 90 ms (`jarvis_exec.rs:643-644`): too short, see below          |
+| Arm                  | 880 Hz, steady                                       | 250 ms     | in the code since the arm tone fix (`jarvis_exec.rs:643-644`)              |
 | Session start        | the theme's start sound, as today (`session.rs:479`) | 560-580 ms | unchanged: marimba about 580 ms, pop about 562 ms                          |
 | Session end          | the theme's stop sound, as today (`session.rs:660`)  | 530-790 ms | unchanged: marimba about 788 ms, pop about 529 ms                          |
 | Standby on / resumed | rising chirp, 523 Hz then 784 Hz                     | 2 x 150 ms | new                                                                        |
 | Standby off / paused | falling chirp, 784 Hz then 523 Hz                    | 2 x 150 ms | new                                                                        |
 | Error (in standby)   | 330 Hz, steady                                       | 400 ms     | v1 plays the Windows "Critical Stop" sound (`MessageBeep`), length unknown |
 
-- **The arm tone** in the code is below the minimum. Lengthening it is a separate small fix, not part of this note,
-  and must land before Batch 2.
+- **The arm tone** was 90 ms in the code until the arm tone fix (880 Hz, 250 ms). A unit test keeps it at 200 ms or more.
 - **The error tone** is new for standby only. `MessageBeep` plays whatever the user's sound scheme sets, which can be
   short or silent. Sessions and single recordings keep the v1 sound, because nothing may change while
   `standby_enabled` is false (section 11). `jarvis_exec::run` plays the v1 error sound itself
@@ -978,8 +977,6 @@ pass, or after the owner decides how to tune.
 - an existing test changes its result;
 - with `standby_enabled` false anything behaves differently;
 - a test would need real audio or real input.
-
-**Before Batch 2:** the arm tone fix (1.5) has landed, as its own commit.
 
 ### Batch 1: pure, no OS code (commits 1-4)
 
