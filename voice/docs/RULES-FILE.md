@@ -15,8 +15,8 @@ Handy checks the file's modification time and size before each utterance and rea
 change, so edits apply to the next thing you say, with no restart. The file is only used while voice rules
 (`voice_rules_enabled`), session mode or Jarvis commands are on.
 
-The `standby_*` keys are for hands-free standby, which is not finished yet. Handy already reads and checks them,
-so a mistake in one counts (see "Mistakes in the file"), but they change nothing for now.
+The `standby_*` keys are for hands-free standby, which is off by default and still being tested. They only do
+something while it is on, but a mistake in one always counts (see "Mistakes in the file").
 
 ## Complete example (these are the defaults)
 
@@ -205,12 +205,12 @@ Turn off the swallowing, so that anything that is not a command is pasted:
 }
 ```
 
-## Hands-free standby (not finished yet)
+## Hands-free standby (still being tested)
 
-In standby, Handy will listen for "Hey Jarvis" while nobody is dictating. The file can change its phrases and
-limits, but it can never turn standby on; that will be a setting in Handy.
+In standby, Handy listens for "Hey Jarvis" while nobody is dictating. The file can change its phrases and limits,
+but it can never turn standby on. With Handy closed, `voice-rules.ps1 -Standby -On` does that.
 
-How an utterance will be read in standby:
+How an utterance is read in standby:
 
 - A `standby_start_phrases` entry ("Hey Jarvis") starts a dictation session, and a `standby_pause_phrases` entry
   ("Jarvis, stop listening") pauses standby. Each must be the **whole** utterance, apart from one trailing
@@ -232,12 +232,17 @@ How an utterance will be read in standby:
 | `standby_max_utterance_ms` | whole number, 1000 to 15000 | Longer speech is dropped without being transcribed. Raise it if you add long phrases. |
 | `standby_max_transcriptions_per_min` | whole number, 1 to 60 | The most utterances transcribed in a minute. |
 | `standby_backoff_s` | whole number, 1 to 600 | How long standby ignores speech once that limit is reached. It doubles each time, up to 600. |
-| `standby_pause_on_battery` | true / false | Pause standby while the laptop runs on battery. |
-| `standby_pause_when_mic_busy` | true / false | Pause standby while another app records, such as a call. |
-| `standby_pause_fullscreen` | true / false | Pause standby during fullscreen games and presentations. |
-| `standby_max_hours` | whole number, 0 to 168 | Pause standby after this many hours with no wake; 0 is off. |
+| `standby_pause_on_battery` | true / false | Pause standby while the laptop runs on battery (Windows). |
+| `standby_pause_when_mic_busy` | true / false | Pause standby while another app records from the default microphone, such as a call (Windows). |
+| `standby_pause_fullscreen` | true / false | Pause standby during fullscreen games and presentations (Windows). |
+| `standby_max_hours` | whole number, 0 to 168 | Pause standby after this many hours with no wake and no voice command, until you resume it from the tray; 0 is off. |
 | `standby_session_send` | true / false | Allow Enter after a paste in sessions started by voice: the "send" phrases and Handy's auto-submit setting. |
 | `standby_session_idle_timeout_s` | whole number, 0 to 86400 | End a session started by voice after this long with no speech; 0 is off. |
+
+Standby also pauses while the computer is locked, for a moment after it wakes from sleep, and while the microphone
+does not work. These have no key. An automatic pause starts 5 to 10 seconds after its cause, without a sound unless
+the microphone failed. When the cause is gone, standby resumes by itself with a rising tone. A pause you made
+yourself, by voice or from the tray, lasts until you resume from the tray.
 
 ### Standby example
 

@@ -1,7 +1,7 @@
 # Design: hands-free standby ("Hey Jarvis" starts a session)
 
-Status: Batches 1 and 2 are implemented, off by default (`standby_enabled`). The decisions are in 12.1, and what was
-built differently is in 12.4 and 12.5. **Next: the owner measures (section 8).** Batch 3 waits for the result.
+Status: Batches 1 to 3 are implemented, off by default (`standby_enabled`). The decisions are in 12.1, and what was
+built differently is in 12.4 to 12.6. **Next: the owner measures (section 8) and tries the automatic pauses.**
 Based on `voice-layer` with Jarvis v1 built and manually tested.
 Citations are `file:line` under `handy-upstream/src-tauri/src/` unless another root is named. Items not checked
 against code or on the owner's laptop are marked **Assumption**; section 12.3 lists them all.
@@ -587,8 +587,7 @@ New for standby:
      also set, the shorter of the two applies. Hotkey sessions keep only `session_safety_timeout_s` (default 0, off).
    - It does not end a false session that keeps hearing speech: every speech onset restarts the count
      (`session.rs:384-389`). A TV is covered by the other mitigations, not by this one.
-5. **Auto-pause while another app records, while locked, and in fullscreen** (4.4, 4.5). These arrive in Batch 3; the
-   Batch 2 build does not have them.
+5. **Auto-pause while another app records, while locked, and in fullscreen** (4.4, 4.5).
 6. **The start beep and the overlay** on every voice start (`session.rs:468-485`), so a false start is noticed.
 7. **The 6.1 risks get a manual test** (10.3) with a real video before standby is used day to day.
 8. **Risky commands get a spoken confirmation**, once the v1.2 confirmation (Jarvis note 5.2) exists. Until then,
@@ -1047,7 +1046,7 @@ Deviations are in 12.5.
    - Tests: parse check with 0 errors, and a run against a fake settings file only.
    - **The owner measures here** (section 8), with no auto-pause built yet, and then decides the battery default.
 
-### Batch 3: the environment, after the measurements (commits 10-11)
+### Batch 3: the environment (commits 10-11): done
 
 10. **`feat: pause standby on battery, lock, sleep, a busy mic and fullscreen`**
     - Files: `standby.rs` (the supervisor thread), `src-tauri/Cargo.toml` (the `windows` features
@@ -1258,8 +1257,61 @@ Where Batch 2 differs from this note, or had to fill a gap in it, the code as bu
   seed of 2.4) and the session is stopped before its first pause, the session does not know which window was focused
   when they began. The guard then treats that as a focus change and does not paste them. Pausing before stopping
   avoids it.
-- **A microphone that dies while standby listens goes unnoticed until Batch 3** adds the supervisor (4.4). The pill
-  stays up and standby hears nothing. None of the automatic pauses exist before that either.
 
 **The script (9.3):** `-Standby -On` does not turn on Jarvis commands. It warns when they are off and says how to turn
 them on.
+
+### 12.6 Batch 3 deviations and decisions (2026-12-20)
+
+As in 12.5, the code as built is the decision. Nothing here has run on a real computer yet: the tests use fakes, so
+assumptions 7-10 and 12-14 of 12.3 are still open.
+
+**When the supervisor runs (4.4):**
+
+- Its thread starts when standby turns on and ends when it turns off, so it does not exist while `standby_enabled`
+  is false. If it cannot start or crashes, standby turns off.
+- It asks the computer before it takes standby's lock, never while holding it. It only asks what the settings make a
+  reason to pause. A question that fails counts as "no".
+
+**Pausing and resuming:**
+
+- **Automatic pauses are silent** (1.5), and the return plays the standby-on tone. Only a failed microphone plays
+  the standby-off tone.
+- **Battery, lock, a busy microphone and fullscreen count from the second look in a row,** so one flicker changes
+  nothing. A pause therefore begins 5 to 10 s after its cause, and ends within 5 s of it. What is already so when
+  standby starts counts at the first look.
+- **During a dictation nothing changes, in the tray either.** A reason that is still there when it ends pauses
+  standby then. One that came and went is forgotten.
+- **A click on the tray item does what the item shows.** It ends a `standby_max_hours` pause and tries a failed
+  microphone at once. The other automatic pauses end only with their cause.
+
+**Sleep:** the first tick after a sleep closes the microphone, and the one 3 s later opens it. With Handy's
+"always-on microphone" the stream stays open and is rebuilt only if it reported a failure.
+
+**A failed microphone:**
+
+- Standby pauses at once, with the tone, and tries again after 2, 5 and 30 s. If the third try fails too, the notice
+  comes, and from then on it tries every 5 minutes. **The 60 s step of 4.4 is not used,** because the notice comes
+  after three failures.
+- The tries are silent. The standby-on tone comes when the microphone delivers sound again, and the notice goes.
+- It only tries while nothing else pauses standby. A click on the tray item tries at once and starts the count over.
+- A microphone counts as recovered after 60 s of work.
+- As for a dictation, if the selected microphone is gone, the default one is used and becomes the selected one.
+
+**A blocked microphone (4.5):**
+
+- If Windows refuses, the notice comes at once, followed by a try every 5 minutes.
+- **Digital silence counts only if not one sample was different from zero for 60 s since standby started** (10 s for
+  each later try). Some drivers with noise suppression deliver zeros between words, so silence after the first sound
+  means nothing. A microphone that is muted or blocked later, without its stream failing, therefore goes unnoticed.
+- Its notice is "Microphone Is Silent", not "Microphone Access Denied": silence does not say which of the two it is.
+
+**`standby_max_hours`** counts from the last start, wake, voice command or resume by the user. Dictations by hotkey
+do not count.
+
+**Known limits:**
+
+- Any program that keeps a capture session active, such as a noise-cancelling service, pauses standby for as long as
+  it runs. `"standby_pause_when_mic_busy": false` turns that check off.
+- A program that records from a microphone other than the default one is missed.
+- Fullscreen video in a browser is often not reported as fullscreen by Windows.
