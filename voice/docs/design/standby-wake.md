@@ -1,11 +1,13 @@
 # Design: hands-free standby ("Hey Jarvis" starts a session)
 
-Status: design spike, no code. Based on `voice-layer` with Jarvis v1 built and manually tested.
+Status: final design; the owner's decisions are in 12.1. No standby code yet, only the measurement script (8.1).
+Based on `voice-layer` with Jarvis v1 built and manually tested.
 Citations are `file:line` under `handy-upstream/src-tauri/src/` unless another root is named. Items not checked
 against code or on the owner's laptop are marked **Assumption**; section 12.3 lists them all.
 
 Related notes: `docs/design/session-mode.md` and `docs/design/owner-decisions.md` in the parent repo, and
-`voice/docs/design/jarvis-commands.md` in this repo ("the Jarvis note").
+`voice/docs/design/jarvis-commands.md` in this repo ("the Jarvis note"). "Decision N" with "(12.1)" is a decision in
+this note; "owner decision N" is one in `owner-decisions.md`.
 
 ## Goal and approach
 
@@ -49,29 +51,29 @@ Paused carries a set of reasons: `Voice`, `Tray`, `Battery`, `Locked`, `Asleep`,
 
 ### 1.2 Transitions
 
-| From               | Trigger                                                                               | To              | Feedback                                                                                         |
-| ------------------ | ------------------------------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------ |
-| Off                | Handy starts with `standby_enabled`, model loaded, indicator shown                    | Standby         | standby tone (5.6 style, new: 660 Hz 90 ms), standby pill, tray state                            |
-| Off                | model fails to load, or the overlay window is missing                                 | Off             | existing model-load notice; log `standby refused reason=...`; never listen without the indicator |
-| Standby            | toggle hotkey press                                                                   | Busy or Session | as today; the standby pill is replaced by the recording overlay                                  |
-| Standby            | "Hey Jarvis" (a start phrase, 1.4)                                                    | Session         | the session's own start beep and overlay (`session.rs:468-485`), as with the hotkey              |
-| Standby            | "Jarvis, scroll down" (wake + allowed command)                                        | Standby         | the action; no beep on success; error beep when blocked (Jarvis note 5.6)                        |
-| Standby            | "Jarvis" alone                                                                        | Standby (armed) | arm tone (880 Hz, as v1)                                                                         |
-| Standby            | "Jarvis, stop listening" (a pause phrase)                                             | Paused(Voice)   | pause tone (new: 440 Hz 120 ms); pill hides; mic closes; tray "standby paused"                   |
-| Standby            | battery / lock / sleep / other app records / fullscreen / mic error                   | Paused(reason)  | pause tone only for `MicError` (with the existing notice); silent for the others                 |
-| Busy               | pipeline drained (`ProcessingFinished`), coordinator `Idle`                           | Standby         | standby pill returns; no tone                                                                    |
-| Session            | "stop listening", hotkey press, safety timeout, cancel                                | Standby         | the session's end beep (as today), then the standby pill; no extra tone                          |
-| Paused(auto)       | every auto reason cleared, coordinator `Idle`                                         | Standby         | standby tone                                                                                     |
-| Paused(Voice/Tray) | tray "Resume standby"                                                                 | Standby         | standby tone                                                                                     |
-| any                | `standby_enabled` set false (tray item, settings UI later; script needs Handy closed) | Off             | pill hides, mic closes, tray as today                                                            |
+| From               | Trigger                                                                                              | To              | Feedback                                                                                         |
+| ------------------ | ---------------------------------------------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------ |
+| Off                | Handy starts with `standby_enabled`, model loaded, indicator shown                                   | Standby         | standby-on tone (1.5), standby pill, tray state                                                  |
+| Off                | model fails to load, or the overlay window is missing                                                | Off             | existing model-load notice; log `standby refused reason=...`; never listen without the indicator |
+| Standby            | toggle hotkey press                                                                                  | Busy or Session | as today; the standby pill is replaced by the recording overlay                                  |
+| Standby            | "Hey Jarvis" (a start phrase, 1.4)                                                                   | Session         | the session's own start beep and overlay (`session.rs:468-485`), as with the hotkey              |
+| Standby            | "Jarvis, scroll down" (wake + allowed command)                                                       | Standby         | the action; no sound on success; error tone (1.5) when blocked                                   |
+| Standby            | "Jarvis" alone, with `jarvis_enabled` on                                                             | Standby (armed) | arm tone (1.5)                                                                                   |
+| Standby            | "Jarvis, stop listening" (a pause phrase)                                                            | Paused(Voice)   | standby-off tone (1.5); pill hides; mic closes; tray "standby paused"                            |
+| Standby            | lock / sleep / other app records / fullscreen / mic error / battery (only if turned on)              | Paused(reason)  | standby-off tone only for `MicError` (with the existing notice); silent for the others           |
+| Busy               | pipeline drained (`ProcessingFinished`), coordinator `Idle`                                          | Standby         | standby pill returns; no tone                                                                    |
+| Session            | "stop listening", hotkey press, idle timeout (6.2: 300 s if voice-started, else only if set), cancel | Standby         | the session's end beep (as today), then the standby pill; no extra tone                          |
+| Paused(auto)       | every auto reason cleared, coordinator `Idle`                                                        | Standby         | standby-on tone                                                                                  |
+| Paused(Voice/Tray) | tray "Resume standby"                                                                                | Standby         | standby-on tone                                                                                  |
+| any                | `standby_enabled` set false (tray item, settings UI later; script needs Handy closed)                | Off             | pill hides, mic closes, tray as today                                                            |
 
 `Paused(Voice)` and `Paused(Tray)` stay paused until the user resumes; a restart of Handy starts in Standby again
-(the pause is runtime state, not a setting).
+(the pause is runtime state, not a setting). With the tray icon off (`show_tray_icon` false or `--no-tray`,
+`tray.rs:800-801`) there is nothing to resume from, so a restart is the only way back. The README must say so.
 
 ### 1.3 The toggle hotkey
 
-Recommended behaviour: **the hotkey works exactly as today in every state**, and standby is turned on and off
-separately.
+**The hotkey works exactly as today in every state**, and standby is turned on and off separately.
 
 - **Standby:** a press starts what it starts today: a session with `session_mode_enabled` and Toggle activation
   (`session.rs:56-62`, `actions.rs:1186-1187`), otherwise a single recording. When it finishes, standby resumes.
@@ -100,11 +102,15 @@ the binding UI, so it is not in v1.
 | "Jarvis, stop listening"                                 | **pause standby** (mic closes)                                     | Jarvis note 1.1 step 4: ends the session (back to Standby) |
 | "stop listening" (no wake)                               | discard                                                            | ends the session                                           |
 | "Jarvis, stop" / "Jarvis, cancel"                        | release modifiers (v1 `Stop`)                                      | release modifiers                                          |
-| wake + 1 to 4 unmatched words                            | error beep, discard                                                | error beep, nothing pasted                                 |
+| wake + 1 to 4 unmatched words                            | error tone (1.5), discard                                          | error beep, nothing pasted                                 |
 | anything else                                            | **discard** (never pasted, never stored)                           | dictation as today                                         |
 | "start listening" (no wake)                              | discard by default; opt-in by adding it to `standby_start_phrases` | dictation                                                  |
 
-**Rule recommended: "Jarvis" alone arms everywhere; only "Hey Jarvis" starts a session, and only in Standby.**
+**Rule (decision 1, 12.1): "Jarvis" alone only arms, in every state. "Hey Jarvis" starts a session, from Standby.**
+Inside a session there is nothing to start, so "Hey Jarvis" arms there as in v1.
+
+Arming needs `jarvis_enabled`, as in v1 (`session.rs:327`, `actions.rs:293-296`). With Jarvis commands off, "Jarvis"
+alone, commands and unmatched words are discarded silently in Standby. Start and pause phrases work either way.
 
 Why not let "Jarvis" alone start a session:
 
@@ -123,6 +129,32 @@ stays simple: "Hey Jarvis" means dictate; for a command, say "Jarvis, scroll dow
 A start phrase must be the **whole** utterance. "Hey Jarvis, take a note: buy milk" is a wake phrase with 5 unmatched
 words, so it is NotCommand and is discarded in Standby. The UX rule, shown in the README: say "Hey Jarvis", wait for
 the start beep, then speak. Section 2.4 keeps words spoken a little early.
+
+### 1.5 Sounds
+
+**Every sound must last at least about 200 ms, or be a short chirp of at least that total length.** The owner's
+laptop clips the start of a sound while the audio device wakes: a 90 ms Win32 `Beep` was inaudible there, and a
+300 ms one was loud.
+
+| Sound                | Proposed                                             | Length     | Today                                                                      |
+| -------------------- | ---------------------------------------------------- | ---------- | -------------------------------------------------------------------------- |
+| Arm                  | 880 Hz, steady                                       | 250 ms     | 880 Hz for 90 ms (`jarvis_exec.rs:643-644`): too short, see below          |
+| Session start        | the theme's start sound, as today (`session.rs:479`) | 560-580 ms | unchanged: marimba about 580 ms, pop about 562 ms                          |
+| Session end          | the theme's stop sound, as today (`session.rs:660`)  | 530-790 ms | unchanged: marimba about 788 ms, pop about 529 ms                          |
+| Standby on / resumed | rising chirp, 523 Hz then 784 Hz                     | 2 x 150 ms | new                                                                        |
+| Standby off / paused | falling chirp, 784 Hz then 523 Hz                    | 2 x 150 ms | new                                                                        |
+| Error (in standby)   | 330 Hz, steady                                       | 400 ms     | v1 plays the Windows "Critical Stop" sound (`MessageBeep`), length unknown |
+
+- **The arm tone** in the code is below the minimum. Lengthening it is a separate small fix, not part of this note,
+  and must land before Batch 2.
+- **The error tone** is new for standby only. `MessageBeep` plays whatever the user's sound scheme sets, which can be
+  short or silent. Sessions and single recordings keep the v1 sound, because nothing may change while
+  `standby_enabled` is false (section 11). `jarvis_exec::run` plays the v1 error sound itself
+  (`jarvis_exec.rs:581`, `:599`), so it must be told when a command came from standby.
+- **A custom sound theme** can be any length; Handy does not check it.
+- All tones play on their own thread, as the arm tone does. A chirp is two `Beep` calls in a row on one thread.
+- **Assumption:** a pure tone from the laptop speakers is not taken for speech by Silero while the standby
+  microphone is open. If it is, the segment is discarded, but it must not use up the arm. Manual test: 10.3 case 3.
 
 ## 2. Audio path in standby
 
@@ -229,14 +261,14 @@ One thread, `voice-standby`, receives segments in order:
    `StartSession`, `PauseStandby`, `Arm`, `Command(Action)`, `Unmatched` or `Discard`.
 6. **Act:**
    - `StartSession`: `coordinator.notify_voice_start()` (2.7).
-   - `Command(a)`: run it only if `jarvis_enabled`, `a` is in the standby safe set (6.3), and the per-action focus
+   - `Command(a)`: run it only if `jarvis_enabled` is on, `a` is in the standby safe set (6.3), and the per-action focus
      policy allows it. The policy is `command_allowed` with the onset window from the sink's probe, as sessions do
      (`session.rs:87-94`, `sink.rs:100-103`). The action runs through `jarvis_exec::run` on a `jarvis` thread, as
      `deliver_jarvis` does (`actions.rs:614`); the v1 rate limiter and preflight apply.
-   - `Arm`: arm from `speech_end` for `jarvis_arm_seconds`, measured on speech times as in sessions
-     (`session.rs:327-357`).
+   - `Arm`: only with `jarvis_enabled` on; arm from `speech_end` for `jarvis_arm_seconds`, measured on speech times
+     as in sessions (`session.rs:327-357`).
    - `PauseStandby`: pause with reason `Voice`.
-   - `Unmatched`: the error beep.
+   - `Unmatched`: the error tone (1.5), only with `jarvis_enabled` on.
    - `Discard`: nothing.
 7. **Drop the text and the samples** (end of scope). Neither is copied anywhere (section 3).
 
@@ -265,7 +297,7 @@ thread:
   - The resulting `Effect::Start` gains `voice: bool`.
   - `run_effect` (`:776-796`) calls a new `session::start_voice(app, "transcribe")` instead of going through
     `ACTION_MAP`. A voice start is always a session, whatever `session_mode_enabled` and the activation say
-    (open question 2).
+    (decision 2, 12.1). It must not go through `session::applies` (`actions.rs:1186`), which requires both.
   - `post_process` is false: the plain "transcribe" binding.
 - **Every later step is the existing session path:** `EndSession` on "stop listening"
   (`transcription_coordinator.rs:667-675`, `session.rs:616-621`), the hotkey ending it as a locked recording
@@ -332,7 +364,7 @@ is kept, so standby and dictation hear the same words.
 - The "Hey Jarvis" utterance itself is a control phrase: **not saved** (no WAV, no history), only the code line.
 - The session it starts is a normal session: each utterance goes to history with its WAV, exactly as a hotkey
   session (`session.rs:553-635`). The user asked to dictate.
-- Direct commands in standby: **recommended not saved either** (open question 9). v1 saves a command's raw text in
+- Direct commands in standby: **not saved either** (decision 9, 12.1). v1 saves a command's raw text in
   history for mishearing data (Jarvis note 6), but standby commands should not grow history at all. The aggregate
   counters show how often wakes or commands go wrong.
 
@@ -348,11 +380,16 @@ it starts the standby sink and hides it only after the sink has stopped.** If th
     (`:20-22`), plus one i18n label in every locale (`bun run check:translations`).
   - **Assumption:** the overlay, a tool window, can stay up for hours without taking focus or being covered.
 - **Tray:** a new `TrayIconState::Standby` (`tray.rs:41-45`, icon map `:216-238`).
-  - It needs new icon files; until then it reuses the recording icons. Tooltip: "Standby: listening for 'Hey Jarvis'".
+  - It must not count as busy. `is_busy()` is `self != Idle` (`tray.rs:50-52`), and `dictation_in_progress`
+    (`tray.rs:247-250`) uses it to hold back file transcription jobs, which would then wait for as long as
+    standby is on.
+  - It needs new icon files; until then it reuses the recording icons (decision 11, 12.1). Tooltip: "Standby:
+    listening for 'Hey Jarvis'".
   - A tray check item "Standby" (the menu already builds `CheckMenuItem`s, `tray.rs:484`, `:726`) pauses and
     resumes. Its string needs a key in every locale.
 - **Windows' own microphone-in-use icon** shows while the stream is open. **Assumption:** on Windows 11 it is shown
   in the taskbar corner and not hidden in the overflow.
+- **With the tray icon off,** the pill and the Windows icon are the only signs.
 - **Paused** closes the stream, so the Windows icon goes away. The pill hides; the tray says "standby paused".
 
 ## 4. Cost control
@@ -367,13 +404,17 @@ it starts the standby sink and hides it only after the sink has stopped.** If th
     today only `is_recording()` and `job_active()` do.
   - `maybe_unload_immediately` must also respect the hold (`:511`).
   - The user's `model_unload_timeout` (default 5 minutes, `settings.rs:154`) applies again as soon as standby
-    pauses.
+    pauses. The idle watcher skips the "immediately" setting (`:328-330`), so entering Paused must release the hold
+    and then call `maybe_unload_immediately`.
+  - The hold does not stop an unload the user asks for: the tray item (`lib.rs:324`), the settings button
+    (`commands/transcription.rs:57`) or deleting the model (`commands/models.rs:128`). If the model is gone when a
+    candidate arrives, the worker starts a load, as a recording does, and drops that candidate.
 - **RAM cost:** the model is resident for as long as standby is active. The current model's files are 477-731 MB
   (`session-mode.md` 1.3); **Assumption:** about 0.6-1.0 GB resident.
   - On this laptop, 83-85% RAM is used with the owner's usual apps open. That is the cost to measure (section 8).
     Standby's own buffers are under 1 MB (2.3).
   - The alternative, unloading after N idle minutes and reloading on the first candidate, trades RAM for a
-    multi-second first wake. It is a possible setting, not the default (open question 8).
+    multi-second first wake. The owner chose to keep it loaded (decision 8, 12.1).
 
 ### 4.2 VAD, the sink and the floor cost
 
@@ -403,7 +444,8 @@ Continuous speech (a TV, a call on speakers) is mostly rejected by the cap (2.2,
 through is bounded by a token bucket:
 
 - `standby_max_transcriptions_per_min` = 20 (one every 3 s on average). Each transcription of a 4.5 s clip is
-  short (**Assumption:** 0.2-0.5 s on this CPU), so 20 a minute is under 15% of one core in the worst case.
+  short (**Assumption:** 0.2-0.5 s on this CPU), so 20 a minute keeps the model busy for at most
+  4-10 s of every minute (7-17% of the time).
 - **When the bucket is empty, back off:** skip all candidates for `standby_backoff_s` = 60 and count
   `rate_limited`.
   - The backoff doubles while the bucket keeps running out (60, 120, 240 s, capped at 600 s).
@@ -422,13 +464,13 @@ enough for every reason below.
 
 | Reason       | Detection                                                                                                                                                                                                                                                                                                               | `windows` feature                                              | Enabled today?                     |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ---------------------------------- |
-| `Battery`    | `GetSystemPowerStatus`: `ACLineStatus == 0`. Only when `standby_pause_on_battery` (default **true**).                                                                                                                                                                                                                   | `Win32_System_Power`                                           | no; add it (Cargo.toml `:117-133`) |
+| `Battery`    | `GetSystemPowerStatus`: `ACLineStatus == 0`. Only when `standby_pause_on_battery` (default **false** until the idle battery cost is measured; decision 7).                                                                                                                                                              | `Win32_System_Power`                                           | no; add it (Cargo.toml `:117-133`) |
 | `Locked`     | `WTSQuerySessionInformationW(WTS_CURRENT_SESSION, WTSSessionInfoEx)`, `SessionFlags == WTS_SESSIONSTATE_LOCK`. Always on, not a setting: nobody to dictate for. **Assumption:** the flag is reported correctly on Windows 11.                                                                                           | `Win32_System_RemoteDesktop`                                   | no; add it                         |
 | `Asleep`     | A wall-clock jump: the tick sees more than 30 s between two `SystemTime` readings 5 s apart. On resume: stop the standby sink, rebuild the stream, wait 3 s, resume. Optional later: `PowerRegisterSuspendResumeNotification` (callback, no HWND).                                                                      | none (or `Win32_System_Power`)                                 | -                                  |
 | `MicBusy`    | Another process has an **active** capture session on the default capture endpoint (4.5). Only when `standby_pause_when_mic_busy` (default **true**).                                                                                                                                                                    | `Win32_Media_Audio` (implied by `Win32_Media_Audio_Endpoints`) | yes                                |
 | `Fullscreen` | `SHQueryUserNotificationState` returns `QUNS_RUNNING_D3D_FULL_SCREEN` or `QUNS_PRESENTATION_MODE`. Only when `standby_pause_fullscreen` (default **true**).                                                                                                                                                             | `Win32_UI_Shell`                                               | no; add it                         |
 | `MicError`   | The recorder's failure flag (`managers/audio.rs:537-546`): today the stream is rebuilt only on the next start (`:931-944`), so standby would sit on a dead stream. The tick checks it and rebuilds with backoff 2, 5, 30, 60 s; after 3 failures, pause with the existing notice (`recording_notice_code`, `:433-444`). | none                                                           | -                                  |
-| `Timeout`    | No wake for `standby_max_hours` (default **0 = off**, owner decides).                                                                                                                                                                                                                                                   | none                                                           | -                                  |
+| `Timeout`    | No wake for `standby_max_hours` (default **0 = off**; decision 6).                                                                                                                                                                                                                                                      | none                                                           | -                                  |
 
 Device changes:
 
@@ -448,7 +490,7 @@ system for hours. A session started from standby mutes and unmutes as today (`se
 
 Windows shares the capture device. Handy and Teams, Zoom or a browser call can record at the same time, so there
 is no error to notice. The concerns are privacy (standby transcribing the user's call) and false triggers (remote
-voices on speakers). **Recommended: auto-pause standby while another app records** (default on).
+voices on speakers). **Standby pauses while another app records** (on by default, decision 7).
 
 Two ways to detect it:
 
@@ -527,12 +569,21 @@ New for standby:
 
 1. **A session starts only on a whole-utterance start phrase** ("Hey Jarvis"), never on "Jarvis" alone (1.4).
 2. **A standby safe set** (6.3) limits direct commands by default.
-3. **No "send" in voice-started sessions** by default (`standby_session_send` false): the trailing-send rule is
-   off, and the text is pasted without Enter. A hotkey session is unchanged.
-4. **An idle timeout for voice-started sessions** (`standby_session_idle_timeout_s`). It reuses the session safety
-   timer (`session.rs:525-549`). Owner decision 3 says to ask before any default, so the proposed default is 0;
-   recommended 120 s (open question 5).
-5. **Auto-pause while another app records, while locked, and in fullscreen** (4.4, 4.5).
+3. **No "send" in voice-started sessions** by default (`standby_session_send` false; decision 4). Nothing presses
+   Enter after a paste:
+   - the trailing-send rule is off (the engine's `enable_send`, which `session::apply_rules` must set), so a spoken
+     "send" is pasted as a word;
+   - Handy's own `auto_submit` setting is ignored for these sessions. Today it presses Enter after every paste,
+     whatever the rules say (`clipboard.rs:989`), so the paste options need a "never submit" flag.
+   - With `standby_session_send` true, both work as in a hotkey session. Hotkey sessions are unchanged.
+4. **An idle timeout of 300 s for voice-started sessions** (`standby_session_idle_timeout_s`; decision 5). After
+   300 s with no speech, the session ends with its end beep and returns to standby.
+   - It reuses the session safety timer (`session.rs:525-549`) with its own value. If `session_safety_timeout_s` is
+     also set, the shorter of the two applies. Hotkey sessions keep only `session_safety_timeout_s` (default 0, off).
+   - It does not end a false session that keeps hearing speech: every speech onset restarts the count
+     (`session.rs:384-389`). A TV is covered by the other mitigations, not by this one.
+5. **Auto-pause while another app records, while locked, and in fullscreen** (4.4, 4.5). These arrive in Batch 3; the
+   Batch 2 build does not have them.
 6. **The start beep and the overlay** on every voice start (`session.rs:468-485`), so a false start is noticed.
 7. **The 6.1 risks get a manual test** (10.3) with a real video before standby is used day to day.
 8. **Risky commands get a spoken confirmation**, once the v1.2 confirmation (Jarvis note 5.2) exists. Until then,
@@ -552,9 +603,10 @@ Not allowed by default, because each is destructive or sends something in some a
 - `new_tab`, `close_tab`;
 - `press` with `enter`, `escape`, `tab`, `space`, `backspace`, `delete`.
 
-A blocked command gives the error beep and logs `jarvis blocked reason=not_allowed` (that reason code exists in
-Jarvis note 5.4). The set is configurable (`standby_commands`, `standby_keys`, section 9). Inside a session every
-v1 command stays allowed, as today.
+A blocked command gives the error tone and logs `jarvis blocked reason=not_allowed`. The Jarvis note lists that
+code (5.4), but the `BlockReason` enum does not have it yet (`jarvis_exec.rs:406-410`); commit 8 adds it. The set
+is configurable (`standby_commands`, `standby_keys`, section 9). Inside a session every v1 command stays allowed,
+as today.
 
 ### 6.4 Off by default
 
@@ -566,7 +618,11 @@ All of these are off by default:
 - a bare "start listening";
 - `jarvis_name_aliases`;
 - "send" in voice-started sessions;
-- `standby_max_hours` and `standby_session_idle_timeout_s` (0, the owner decides).
+- `standby_max_hours` (0);
+- `standby_pause_on_battery`, until the battery measurement (8.2).
+
+On by default once standby is enabled: the pauses for another app recording and for fullscreen, and the 300 s
+timeout for voice-started sessions.
 
 ## 7. The seam for a future keyword spotter (Stage B)
 
@@ -653,7 +709,10 @@ Ruled out by the session-mode note: none that needs a cloud service.
 glue, sink, segmenter) is slower (**Assumption:** the gap matters for the floor cost). Dev-build numbers are an
 upper bound.
 
-### 8.1 The script (to be written in commit 9: `voice/scripts/standby-cost.ps1`, built-in tools only)
+### 8.1 The script (`voice/scripts/standby-cost.ps1`, built-in tools only)
+
+It already exists, in its own commit ahead of the plan in section 11, and needs no standby code. The floor can be
+measured on a plain Handy session now.
 
 ```
 powershell -ExecutionPolicy Bypass -File voice\scripts\standby-cost.ps1 -Label silence -Minutes 10 -IntervalSeconds 5
@@ -661,17 +720,16 @@ powershell -ExecutionPolicy Bypass -File voice\scripts\standby-cost.ps1 -Label s
 
 **Sampling,** every `IntervalSeconds` for `Minutes`:
 
-- **Handy CPU %:** from the delta of `(Get-Process handy).TotalProcessorTime`, divided by the interval times
-  `[Environment]::ProcessorCount`.
-  - This is a percentage of the whole machine; also report it as a percentage of one core.
-  - It uses no localized counter names. `Get-Counter '\Process(handy)\% Processor Time'` is an optional
-    cross-check on English Windows; `typeperf` is the fallback.
+- **Handy CPU %:** from the change in `TotalProcessorTime`, as a percentage of the whole machine and of one core.
 - **Handy memory:** `WorkingSet64` and `PrivateMemorySize64` in MB.
 - **System CPU %:** `Get-Counter '\Processor(_Total)\% Processor Time'` (English counter name; skipped if it fails).
-- **Battery:** `(Get-CimInstance Win32_Battery).EstimatedChargeRemaining` and `BatteryStatus` (2 = on AC).
+- **Battery:** charge % and whether the laptop is plugged in, from `Win32_Battery`.
 
-**Output:** a CSV in `%TEMP%` (path printed) and a summary of mean, p95 and max CPU, plus mean and max working set.
-It reads only: no settings, no history, nothing about audio.
+**Output:** a CSV in `%TEMP%` (path printed) and a summary with min, average, p95 and max of each value. It reads
+only: no settings, no history, nothing about audio.
+
+**Not counted:** Handy's webview processes (`msedgewebview2.exe`), which draw the overlay. Compare "System CPU"
+between runs to see them.
 
 **Runs, 10 minutes each,** with standby on (or, for the baseline, Handy idle with the model loaded and standby off),
 Notepad focused, the laptop plugged in:
@@ -683,7 +741,7 @@ Notepad focused, the laptop plugged in:
 
 Also record, from the console's code lines: wakes, commands, `rate_limited`, and the 10-minute stats line.
 
-**Option available today, without any new code:** measure (a) with an idle hotkey session in a new Notepad window.
+**Available now, before any standby code:** measure (a) with an idle hotkey session in a new Notepad window.
 This is the floor cost (recorder plus VAD plus segmenter, plus the visualizer standby will turn off). It is the
 SESSION-TEST-PLAN idle case 27, made longer.
 
@@ -693,12 +751,16 @@ SESSION-TEST-PLAN idle case 27, made longer.
 2. Set "Screen and sleep on battery" to Never by hand for the test, and restore it afterwards. The script does not
    change power settings.
 3. Unplug, with standby **off**, for 60 minutes. Record the % drop.
-4. Charge to the same level again, then repeat with standby **on** (`standby_pause_on_battery` set false for the
-   test, or it pauses).
+4. Charge to the same level again, then repeat with standby **on**. `standby_pause_on_battery` must be false, which is
+   the default.
 5. Run `powercfg /batteryreport /output "%TEMP%\battery-report.html"` afterwards. Its "Recent usage" and "Battery
    usage" tables show the drain for both periods.
 
+The owner then decides whether `standby_pause_on_battery` should be on by default (decision 7).
+
 ### 8.3 Acceptance thresholds (proposed; the owner may change them)
+
+The summary's "average" is the mean used here. The 60 s window in (b) is read from the CSV.
 
 | Case             | Threshold                                                                                                              |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -720,10 +782,10 @@ SESSION-TEST-PLAN idle case 27, made longer.
    - a shorter cap (3.5 s);
    - a smaller bucket (10 a minute) and a longer backoff;
    - pause while media plays (**Assumption:** detectable through render-endpoint sessions; not designed here).
-3. **RAM is too high:** allow unloading while idle with a slow first wake (open question 8), or a smaller model for
-   standby only (`moonshine-streaming-tiny`, MIT, 50 MB, `session-mode.md` 1.3). Two resident models need their own
-   measurement.
-4. **Battery is too high:** keep `standby_pause_on_battery` on by default (it is), and stop there.
+3. **RAM is too high:** ask the owner to revisit decision 8 (unload while idle, with a slow first wake), or a
+   smaller model for standby only (`moonshine-streaming-tiny`, MIT, 50 MB, `session-mode.md` 1.3). Two resident
+   models need their own measurement.
+4. **Battery is too high:** turn `standby_pause_on_battery` on by default, and stop there.
 5. **Everything is too high:** Stage B behind `WakeGate` (section 7).
 
 ## 9. Config and settings
@@ -740,23 +802,23 @@ voice-rules file: hot-reloaded on the next utterance, validated by the engine, a
 
 ### 9.2 Voice-rules file keys (`voice-rules.json`, engine `Config`; documented in `voice/docs/RULES-FILE.md`)
 
-| Key                                  | Default                                                                                                                               | Meaning                                                                                  |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `standby_start_phrases`              | `["hey jarvis", "jarvis start listening", "hey jarvis start listening"]`                                                              | Whole utterances that start a session from standby. An empty list disables voice starts. |
-| `standby_pause_phrases`              | `["jarvis stop listening", "hey jarvis stop listening"]`                                                                              | Whole utterances that pause standby.                                                     |
-| `standby_commands`                   | `["scroll_down", "scroll_down_little", "scroll_down_lot", "scroll_up", "scroll_up_little", "scroll_up_lot", "switch_window", "stop"]` | Commands allowed directly in standby (6.3).                                              |
-| `standby_keys`                       | `["up", "down", "left", "right", "page_up", "page_down", "home", "end"]`                                                              | Keys `press` may send directly in standby.                                               |
-| `standby_silence_ms`                 | `800`                                                                                                                                 | 2.2.                                                                                     |
-| `standby_min_speech_ms`              | `300`                                                                                                                                 | 2.2.                                                                                     |
-| `standby_max_utterance_ms`           | `4500`                                                                                                                                | The length cap (2.3).                                                                    |
-| `standby_max_transcriptions_per_min` | `20`                                                                                                                                  | 4.3.                                                                                     |
-| `standby_backoff_s`                  | `60`                                                                                                                                  | 4.3; doubles up to 600.                                                                  |
-| `standby_pause_on_battery`           | `true`                                                                                                                                | 4.4.                                                                                     |
-| `standby_pause_when_mic_busy`        | `true`                                                                                                                                | 4.5.                                                                                     |
-| `standby_pause_fullscreen`           | `true`                                                                                                                                | 4.4.                                                                                     |
-| `standby_max_hours`                  | `0` (off)                                                                                                                             | Pause standby after this many hours with no wake.                                        |
-| `standby_session_send`               | `false`                                                                                                                               | The trailing "send" rule in voice-started sessions (6.2).                                |
-| `standby_session_idle_timeout_s`     | `0` (off)                                                                                                                             | End a voice-started session after this long with no speech (6.2).                        |
+| Key                                  | Default                                                                                                                               | Meaning                                                                                                        |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `standby_start_phrases`              | `["hey jarvis", "jarvis start listening", "hey jarvis start listening"]`                                                              | Whole utterances that start a session from standby. An empty list disables voice starts.                       |
+| `standby_pause_phrases`              | `["jarvis stop listening", "hey jarvis stop listening"]`                                                                              | Whole utterances that pause standby.                                                                           |
+| `standby_commands`                   | `["scroll_down", "scroll_down_little", "scroll_down_lot", "scroll_up", "scroll_up_little", "scroll_up_lot", "switch_window", "stop"]` | Commands allowed directly in standby (6.3).                                                                    |
+| `standby_keys`                       | `["up", "down", "left", "right", "page_up", "page_down", "home", "end"]`                                                              | Keys `press` may send directly in standby.                                                                     |
+| `standby_silence_ms`                 | `800`                                                                                                                                 | 2.2.                                                                                                           |
+| `standby_min_speech_ms`              | `300`                                                                                                                                 | 2.2.                                                                                                           |
+| `standby_max_utterance_ms`           | `4500`                                                                                                                                | The length cap (2.3).                                                                                          |
+| `standby_max_transcriptions_per_min` | `20`                                                                                                                                  | 4.3.                                                                                                           |
+| `standby_backoff_s`                  | `60`                                                                                                                                  | 4.3; doubles up to 600.                                                                                        |
+| `standby_pause_on_battery`           | `false`                                                                                                                               | 4.4. To be decided again after the battery measurement (8.2).                                                  |
+| `standby_pause_when_mic_busy`        | `true`                                                                                                                                | 4.5.                                                                                                           |
+| `standby_pause_fullscreen`           | `true`                                                                                                                                | 4.4.                                                                                                           |
+| `standby_max_hours`                  | `0` (off)                                                                                                                             | Pause standby after this many hours with no wake.                                                              |
+| `standby_session_send`               | `false`                                                                                                                               | Allow Enter after a paste in voice-started sessions: the trailing "send" rule and Handy's `auto_submit` (6.2). |
+| `standby_session_idle_timeout_s`     | `300`                                                                                                                                 | End a voice-started session after this long with no speech (6.2). `0` turns it off.                            |
 
 **Backward compatibility:** an old rules file without these keys loads with the defaults, as the Jarvis keys did.
 Wrong types and unknown command or key names are errors with the existing messages.
@@ -813,7 +875,7 @@ The tray check item stays the quick runtime pause.
 
 **Config:**
 
-- An empty `standby_start_phrases` turns every start into Arm.
+- With an empty `standby_start_phrases`, "Hey Jarvis" gives Arm and "Jarvis start listening" gives Unmatched.
 - An old file loads with the defaults; wrong types are errors.
 - `process()` and `parse_command` output are unchanged for every existing test.
 
@@ -840,8 +902,15 @@ The tray check item stays the quick runtime pause.
     existing fake-VAD harness).
 - **Commands in standby:**
   - the safe set filter (close tab blocked, scroll allowed);
-  - `jarvis_enabled` off means commands are ignored but StartSession still works;
+  - `jarvis_enabled` off means Arm, Command and Unmatched do nothing, but start and pause phrases still work;
   - the focus policy for `press`.
+- **Voice-started sessions:**
+  - with `standby_session_send` false nothing submits, even with `auto_submit` on; with it true, as a hotkey session;
+  - the timeout is 300 s by default; the shorter of it and `session_safety_timeout_s` applies; a hotkey session uses
+    only `session_safety_timeout_s`.
+- **Indicators and sounds:**
+  - `TrayIconState::Standby` is not busy;
+  - every standby tone lasts at least 200 ms in total.
 - **Coordinator** (`transcription_coordinator.rs` tests, next to the `EndSession` tests):
   - `VoiceStart` in Idle starts a locked recording;
   - in Recording or Processing it is ignored;
@@ -871,9 +940,11 @@ The tray check item stays the quick runtime pause.
 2. **Start and end a session:** "Hey Jarvis", wait for the beep, dictate into Notepad, then "Stop listening"; back
    to the standby pill. Repeat, starting to speak 0.5 s before the beep: the first word is kept (2.4).
 3. **Direct commands:** "Jarvis, scroll down" over a long page; "Jarvis" ... "scroll down"; "Jarvis, close tab"
-   gives the error beep and the tab stays; with Jarvis off, nothing happens.
+   gives the error tone and the tab stays; with Jarvis off, nothing happens. Every tone is clearly audible, and the
+   arm tone does not use up the arm.
 4. **The hotkey from standby:** a single recording and a hotkey session; both return to standby.
-5. **"Jarvis, stop listening":** paused; the mic icon goes away; tray resume works.
+5. **"Jarvis, stop listening":** standby-off tone, paused, the mic icon goes away. "Hey Jarvis" does nothing now. The
+   tray's "Resume standby" brings back the pill and the standby-on tone.
 6. **False triggers:** a 10-minute podcast at normal volume with Notepad focused. Record CPU (8.1 b), session
    starts and commands; expected 0 and 0.
 7. **A video that says "Jarvis" and "hey Jarvis":** an Iron Man clip compilation in a blank tab, Notepad focused.
@@ -881,12 +952,16 @@ The tray check item stays the quick runtime pause.
 8. **A call:** a browser call test page or Teams test call gives Paused(MicBusy); ending the call resumes.
 9. **Lock:** Win+L gives Paused; unlock resumes.
 10. **Sleep:** sleep and resume; standby comes back within about 10 s and works.
-11. **Battery:** unplug gives Paused (default); plug in resumes.
+11. **Battery:** by default, unplugging changes nothing. With `standby_pause_on_battery` true, unplugging gives Paused
+    and plugging in resumes.
 12. **Fullscreen:** a fullscreen video or game gives Paused.
 13. **Microphone:**
     - unplug the USB microphone or headset: `MicError`, then fallback or notice;
     - turn Windows mic privacy off for desktop apps: the notice, with no retry storm.
 14. **Off means off:** `standby_enabled` false gives no mic icon while idle, and dictation behaves as before.
+15. **The voice-session timeout:** "Hey Jarvis", then silence. After about 300 s the end beep plays and the standby
+    pill returns. A hotkey session left silent for the same time stays open.
+16. **No send:** in a voice-started session in Notepad, "buy milk send" pastes the words and adds no new line.
 
 ## 11. Implementation plan
 
@@ -903,6 +978,8 @@ pass, or after the owner decides how to tune.
 - an existing test changes its result;
 - with `standby_enabled` false anything behaves differently;
 - a test would need real audio or real input.
+
+**Before Batch 2:** the arm tone fix (1.5) has landed, as its own commit.
 
 ### Batch 1: pure, no OS code (commits 1-4)
 
@@ -924,8 +1001,7 @@ pass, or after the owner decides how to tune.
 4. **`feat: backend-only standby_enabled setting, off by default`**
    - Files: `settings.rs`, `src/bindings.ts` (11.4).
    - Tests: the settings default and old-file tests.
-   - Stop if: `src/bindings.ts` has uncommitted changes when the commit starts (the owner's regenerated copy); ask
-     the owner first.
+   - Stop if: `src/bindings.ts` is dirty when the commit starts; ask the owner (11.4).
 
 ### Batch 2: wiring, behind `standby_enabled` (commits 5-9)
 
@@ -942,9 +1018,10 @@ pass, or after the owner decides how to tune.
      handy-recorder.
 7. **`feat: start a session by voice`**
    - Files: `transcription_coordinator.rs` (`Command::VoiceStart`, `Effect::Start.voice`, the idle hook),
-     `session.rs` (`start_voice` with the seed and the standby-only send and idle-timeout options).
-   - Tests: the coordinator tests in 10.2.
-   - Stop if: an existing coordinator test changes.
+     `session.rs` (`start_voice` with the seed, the send option and the idle timeout), `clipboard.rs` and `actions.rs`
+     (the "never submit" paste option, 6.2).
+   - Tests: the coordinator and voice-started session tests in 10.2.
+   - Stop if: an existing coordinator, session or clipboard test changes.
 8. **`feat: the standby worker and its indicators`**
    - Files:
      - `standby.rs` (the worker: gate, discreet ASR, `parse_standby`, act);
@@ -953,14 +1030,13 @@ pass, or after the owner decides how to tune.
      - `overlay.rs` (a standby overlay flag);
      - `src/overlay/RecordingOverlay.tsx` (the standby pill);
      - `src/i18n/locales/*/translation.json` (the pill label and the tray strings);
-     - `jarvis_exec.rs` (the standby tones, the safe-set check).
-   - Tests: 10.2 privacy and commands-in-standby; `bun run check:translations`; `bun run lint`.
+     - `jarvis_exec.rs` (the standby tones of 1.5, the safe-set check, `BlockReason::NotAllowed`).
+   - Tests: 10.2 privacy, commands in standby, indicators and sounds; `bun run check:translations`; `bun run lint`.
    - Stop if: a new frontend event or notice code is needed beyond the overlay state.
-9. **`feat(scripts): -Standby switch and the standby cost script`**
-   - Files: `voice/scripts/voice-rules.ps1`, new `voice/scripts/standby-cost.ps1`.
-   - Tests: parse check with 0 errors, and a run against a fake settings file only. The cost script is run by the
-     owner (section 8).
-   - **The owner measures here.**
+9. **`feat(scripts): add a -Standby switch to voice-rules.ps1`**
+   - Files: `voice/scripts/voice-rules.ps1`. The cost script is already committed (8.1).
+   - Tests: parse check with 0 errors, and a run against a fake settings file only.
+   - **The owner measures here** (section 8), with no auto-pause built yet, and then decides the battery default.
 
 ### Batch 3: the environment, after the measurements (commits 10-11)
 
@@ -982,18 +1058,17 @@ the committed file in noise:
 - the `isLaptop` doc comment, where the Windows stub's comment replaces the macOS one;
 - the joining of setting fields on one line (`session_mode_enabled?: boolean; jarvis_enabled?: boolean;`).
 
-The owner's own regenerated copy is in a stash and in the working tree today. **Never commit that noise:**
+**Never commit that noise:**
 
-1. **Before the commit:**
-   - if `git status` shows `src/bindings.ts` modified, stop and ask the owner;
-   - never stash, pop, drop or overwrite their copy.
+1. **Before the step, the owner discards it** with `git checkout -- src/bindings.ts`. The task never does this itself:
+   if `git status` shows the file as modified when it starts, it stops and asks.
 2. **Hand-edit the committed version:** add `standby_enabled?: boolean;` on its own line after the
    `jarvis_enabled` field, with the doc comment exactly as specta writes it for `jarvis_enabled` (copy its shape).
 3. **Check:** `git diff -- src/bindings.ts` must show only the added field lines, and `isLaptop` must be untouched.
 4. **Do not run the app to regenerate.** The owner's next dev run regenerates it; the committed field must match
    what specta writes, apart from the known noise.
 
-### 11.5 Effort estimate
+### 11.5 Effort estimate (the cost script is done and not counted)
 
 - Batch 1: about 1-1.5 days of agent work. The engine and the pure state machine are the bulk of the tests.
 - Batch 2: about 3-4 days. Commit 6 (the audio-manager takeover) and commit 8 (the worker plus the frontend and i18n
@@ -1002,40 +1077,40 @@ The owner's own regenerated copy is in a stash and in the working tree today. **
   2 hours, plus 2 hours of battery runs).
 - In this project's task sizes, roughly 5-6 task prompts like tasks 15-17.
 
-## 12. Open questions, risks and assumptions
+## 12. Decisions, risks and assumptions
 
-### 12.1 Open questions for the owner (each with a recommendation)
+### 12.1 Decisions (the owner, 2026-12-19)
 
-1. **"Hey Jarvis" starts a session, and "Jarvis" alone only arms, in every state (1.4).** Recommended: yes.
-2. **A voice start always gives a session**, whatever `session_mode_enabled` and the activation mode say (the
-   hotkey keeps its own settings). Recommended: yes.
-3. **Direct commands in standby are limited to the safe set** (6.3: scroll, switch window, arrows, page, home, end,
-   stop). New and close tab, Enter, Escape and the editing keys come only by config, and later with the v1.2
-   confirmation. Recommended: yes.
-4. **"Send" (Enter after the paste) is off in voice-started sessions.** Recommended: off by default.
-5. **An idle timeout for voice-started sessions.** Owner decision 3 asks before any default. Recommended: 120 s for
-   voice-started sessions only; hotkey sessions unchanged.
-6. **Pause standby after N hours without a wake.** Recommended: off by default, with 8 h suggested if you want one.
-7. **The auto-pause defaults:** on battery, while another app records, in fullscreen or presentation mode.
-   Recommended: all three on.
-8. **The model stays loaded the whole time standby is active** (~0.6-1.0 GB, **Assumption**), against unloading
-   with a slow first wake. Recommended: keep it loaded while in Standby; unload follows your setting while Paused.
-9. **Standby saves nothing:** no history and no WAV for wakes or direct commands; codes and 10-minute counters
-   only. Recommended: yes. The cost is that `history_peek.py` section D will not see standby mishearings.
-10. **"Jarvis, stop listening" pauses standby by voice**, and resuming needs the tray (or a restart). Recommended:
-    yes. It fails closed: a false trigger only turns listening off.
-11. **The indicator:** a persistent small standby pill even with overlay None, plus the tray state. It needs a small
-    frontend and i18n change and, later, new tray icons. Recommended: yes; reuse the recording tray icons until
-    new ones exist.
-12. **A bare "start listening" (no wake word) as a start phrase.** Recommended: off by default (it is common
-    English).
+1. **"Hey Jarvis" starts a session, and "Jarvis" alone only arms, in every state:** yes (1.4).
+2. **A voice start always gives a session,** whatever `session_mode_enabled` and the activation mode say: yes (2.7).
+   The hotkey keeps its own settings.
+3. **Direct commands in standby are limited to the safe set:** yes (6.3). That is scroll, switch window, arrows, page up
+   and down, home, end and stop. New and close tab, Enter, Escape and the editing keys come only by config.
+4. **"Send" (Enter after the paste) is off in voice-started sessions** by default, with `standby_session_send` to turn
+   it on: yes (6.2).
+5. **The idle timeout for voice-started sessions is 300 seconds** (6.2). It plays the end beep and returns to standby.
+   Hotkey sessions are unchanged, with no default timeout.
+6. **Pausing standby after N hours without a wake:** off by default, configurable with `standby_max_hours` (4.4).
+7. **Auto-pause defaults** (4.4, 4.5): another app using the microphone **on**; fullscreen or presentation **on**; on
+   battery **off**, until the owner has measured the idle battery cost after Batch 2 (8.2) and decides again.
+8. **The model stays loaded while in Standby.** While Paused, unloading follows the user's setting: yes (4.1).
+9. **Standby saves nothing:** only codes and the 10-minute counters: yes (section 3). The cost is that
+   `history_peek.py` section D does not see standby mishearings.
+10. **"Jarvis, stop listening" pauses standby by voice,** and the tray resumes it: yes (1.2). It fails closed: a false
+    trigger only turns listening off.
+11. **The standby indicator is persistent even with overlay None,** plus the tray state: yes (3.4). It reuses the
+    recording tray icons until new ones exist.
+12. **A bare "start listening" as a start phrase:** off by default (1.4).
+
+Also decided: every sound lasts at least about 200 ms or is a short chirp (1.5), and the owner discards the
+`bindings.ts` noise before commit 4 (11.4).
 
 ### 12.2 Top 5 risks
 
 1. **A false session start from media or a call** pastes someone else's speech into the focused window and, with
    "send", could press Enter in a chat.
    - Mitigations: the whole-utterance "Hey Jarvis" rule, no send in voice-started sessions, the auto-pause while
-     another app records, the focus guard, the beep and overlay, and the video test (10.3 case 7).
+     another app records (from Batch 3), the focus guard, the beep and overlay, and the video test (10.3 case 7).
 2. **A privacy leak through an existing logging or storage path.** The debug-build transcript logs
    (`managers/transcription.rs:1058-1061`, `actions.rs:285-289`, with `redact_text` passing text through in debug,
    `utils.rs:17-23`), the WAV saved before transcription (`actions.rs:229-243`) and the hook all leak if standby
@@ -1044,8 +1119,8 @@ The owner's own regenerated copy is in a stash and in the working tree today. **
      capability, and the privacy tests.
 3. **Idle cost too high on this laptop:** Silero VAD every 32 ms, the resident model (RAM at 83-85% with the
    owner's apps), and ASR on bursts during background speech.
-   - Mitigations: the quiet sink, the cap and the skip rules, the bucket and backoff, the battery pause, and
-     measurement before Batch 3, with Stage B as the exit.
+   - Mitigations: the quiet sink, the cap and the skip rules, the bucket and backoff, and measurement before Batch 3,
+     with the battery pause (off by default) and Stage B as the exits.
 4. **Microphone handover races** between standby, a hotkey recording and a voice start: lost words at the switch,
    "Already recording" errors, or a coordinator left Busy.
    - Mitigations: the takeover inside the audio manager under its state lock, every transition on the coordinator
@@ -1085,3 +1160,4 @@ The owner's own regenerated copy is in a stash and in the working tree today. **
     change Cargo.lock.
 19. A trained openWakeWord model's license is unclear because of its training data. Ask before shipping one.
 20. Rustpotter builds on Windows MSVC, and the license of sherpa-onnx's KWS models is per model card.
+21. Silero does not take the arm, standby or error tones from the laptop speakers for speech (1.5).
