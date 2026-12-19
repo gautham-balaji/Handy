@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Сочетания клавиш заблокированы Secure Input",
     "language": "Язык",
     "autoLanguage": "Авто",
-    "otherLanguages": "Другие языки"
+    "otherLanguages": "Другие языки",
+    "standby": "Режим ожидания",
+    "standbyListening": "Режим ожидания: слушает «Hey Jarvis»",
+    "standbyPaused": "Режим ожидания приостановлен"
   },
   "sidebar": {
     "general": "Общие",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Расшифровка...",
     "processing": "Обработка...",
-    "loadingModel": "Загрузка модели..."
+    "loadingModel": "Загрузка модели...",
+    "standby": "Режим ожидания"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} может блокировать 1 сочетание клавиш",

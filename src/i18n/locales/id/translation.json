@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Pintasan diblokir oleh Secure Input",
     "language": "Bahasa",
     "autoLanguage": "Otomatis",
-    "otherLanguages": "Bahasa Lain"
+    "otherLanguages": "Bahasa Lain",
+    "standby": "Siaga",
+    "standbyListening": "Siaga: mendengarkan \"Hey Jarvis\"",
+    "standbyPaused": "Siaga dijeda"
   },
   "sidebar": {
     "general": "Umum",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Mentranskripsikan...",
     "processing": "Memproses...",
-    "loadingModel": "Memuat model..."
+    "loadingModel": "Memuat model...",
+    "standby": "Siaga"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} mungkin memblokir 1 pintasan",

@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Phím tắt bị Secure Input chặn",
     "language": "Ngôn ngữ",
     "autoLanguage": "Tự động",
-    "otherLanguages": "Ngôn ngữ khác"
+    "otherLanguages": "Ngôn ngữ khác",
+    "standby": "Chế độ chờ",
+    "standbyListening": "Chế độ chờ: đang nghe \"Hey Jarvis\"",
+    "standbyPaused": "Chế độ chờ đã tạm dừng"
   },
   "sidebar": {
     "general": "Chung",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Đang chuyển đổi...",
     "processing": "Đang xử lý...",
-    "loadingModel": "Đang tải mô hình..."
+    "loadingModel": "Đang tải mô hình...",
+    "standby": "Chế độ chờ"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} có thể đang chặn 1 phím tắt",

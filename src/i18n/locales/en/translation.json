@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Shortcuts blocked by Secure Input",
     "language": "Language",
     "autoLanguage": "Auto",
-    "otherLanguages": "Other Languages"
+    "otherLanguages": "Other Languages",
+    "standby": "Standby",
+    "standbyListening": "Standby: listening for \"Hey Jarvis\"",
+    "standbyPaused": "Standby paused"
   },
   "sidebar": {
     "general": "General",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Transcribing...",
     "processing": "Processing...",
-    "loadingModel": "Loading model..."
+    "loadingModel": "Loading model...",
+    "standby": "Standby"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} may be blocking 1 shortcut",

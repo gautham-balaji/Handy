@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Secure Input ले सर्टकटहरू रोकेको छ",
     "language": "भाषा",
     "autoLanguage": "स्वतः",
-    "otherLanguages": "अन्य भाषाहरू"
+    "otherLanguages": "अन्य भाषाहरू",
+    "standby": "स्ट्यान्डबाइ",
+    "standbyListening": "स्ट्यान्डबाइ: \"Hey Jarvis\" सुन्दै",
+    "standbyPaused": "स्ट्यान्डबाइ रोकिएको छ"
   },
   "sidebar": {
     "general": "सामान्य",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "ट्रान्सक्राइब गरिँदैछ...",
     "processing": "प्रशोधन गरिँदैछ...",
-    "loadingModel": "मोडेल लोड गरिँदैछ..."
+    "loadingModel": "मोडेल लोड गरिँदैछ...",
+    "standby": "स्ट्यान्डबाइ"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} ले 1 सर्टकट रोकिरहेको हुन सक्छ",

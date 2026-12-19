@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Scorciatoie bloccate da Secure Input",
     "language": "Lingua",
     "autoLanguage": "Automatico",
-    "otherLanguages": "Altre lingue"
+    "otherLanguages": "Altre lingue",
+    "standby": "Standby",
+    "standbyListening": "Standby: in ascolto di \"Hey Jarvis\"",
+    "standbyPaused": "Standby in pausa"
   },
   "sidebar": {
     "general": "Generale",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Trascrizione...",
     "processing": "Elaborazione...",
-    "loadingModel": "Caricamento del modello..."
+    "loadingModel": "Caricamento del modello...",
+    "standby": "Standby"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} potrebbe bloccare 1 scorciatoia",

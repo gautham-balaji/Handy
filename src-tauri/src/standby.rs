@@ -18,15 +18,17 @@ use crate::audio_toolkit::segmenter::{Cut, SegmenterConfig};
 use crate::jarvis_exec::{self, ArmDeadline, Beep};
 use crate::managers::audio::{pad_short_recording, AudioRecordingManager, StandbyCapture};
 use crate::managers::transcription::TranscriptionManager;
+use crate::overlay;
 use crate::session;
 use crate::settings::get_settings;
+use crate::tray::{self, StandbyTray};
 use crate::utils;
 use crate::voice_rules_file;
 use crate::TranscriptionCoordinator;
 use std::cell::Cell;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -258,7 +260,112 @@ impl SleepDetector {
     }
 }
 
+// ---- the indicator
+
+/// Whether the user can see that standby listens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// Asked for; the tray or the overlay has not answered yet.
+    Pending,
+    /// Both show it.
+    Yes,
+    /// It failed to show, or is gone.
+    No,
+}
+
+/// What the tray and the overlay said about the indicator asked for last. Each
+/// shows its part on the main thread and answers when it did or could not;
+/// nobody waits for them. An answer to an earlier request counts for nothing.
+#[derive(Debug, Default)]
+struct Indicator {
+    request: u64,
+    tray: Option<bool>,
+    pill: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Tray,
+    Pill,
+}
+
+impl Indicator {
+    /// A new request, unanswered. Never 0.
+    fn ask(&mut self) -> u64 {
+        self.forget();
+        self.request
+    }
+
+    fn forget(&mut self) {
+        *self = Self {
+            request: self.request + 1,
+            ..Self::default()
+        };
+    }
+
+    fn state(&self) -> Shown {
+        match (self.tray, self.pill) {
+            (Some(false), _) | (_, Some(false)) => Shown::No,
+            (Some(true), Some(true)) => Shown::Yes,
+            _ => Shown::Pending,
+        }
+    }
+
+    /// Notes an answer. Returns whether it changed [`Self::state`].
+    fn answer(&mut self, request: u64, part: Part, shows: bool) -> bool {
+        if request != self.request {
+            return false;
+        }
+        let before = self.state();
+        *match part {
+            Part::Tray => &mut self.tray,
+            Part::Pill => &mut self.pill,
+        } = Some(shows);
+        self.state() != before
+    }
+}
+
+static INDICATOR: Mutex<Indicator> = Mutex::new(Indicator {
+    request: 0,
+    tray: None,
+    pill: None,
+});
+
+fn indicator() -> MutexGuard<'static, Indicator> {
+    INDICATOR.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The tray shows the standby state of `request`, or failed to.
+pub(crate) fn tray_answers(app: &AppHandle, request: u64, shows: bool) {
+    answer(app, request, Part::Tray, shows);
+}
+
+/// The overlay shows the standby pill of `request`, or failed to.
+pub(crate) fn pill_answers(app: &AppHandle, request: u64, shows: bool) {
+    answer(app, request, Part::Pill, shows);
+}
+
+/// Runs on the main thread, so it must not touch [`STANDBY`], whose lock is
+/// held while the microphone opens. The coordinator's thread looks instead:
+/// after every command it lets standby listen, or stop without an indicator.
+fn answer(app: &AppHandle, request: u64, part: Part, shows: bool) {
+    if !indicator().answer(request, part, shows) {
+        return;
+    }
+    if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+        coordinator.notify_standby_ready();
+    }
+}
+
 // ---- the state machine
+
+/// What the tray's "Standby" item says. Recordings do not change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presence {
+    Off,
+    On,
+    Paused,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandbyState {
@@ -287,9 +394,19 @@ pub(crate) enum StandbySound {
 
 /// What the controller needs done. The app implements it; tests fake it.
 pub(crate) trait StandbyHost {
-    /// Shows the standby indicator. False when it cannot be shown.
+    /// Asks for the standby indicator. False while it does not show;
+    /// [`Self::indicator`] says whether it still may. Returns at once.
     fn show_indicator(&mut self) -> bool;
     fn hide_indicator(&mut self);
+    /// What became of the indicator. When it changes, the controller is
+    /// settled again.
+    fn indicator(&mut self) -> Shown {
+        Shown::Yes
+    }
+    /// Standby was turned on, off, paused or resumed.
+    fn presence(&mut self, presence: Presence) {
+        let _ = presence;
+    }
     /// Opens the microphone for standby. False when that fails.
     fn start_listening(&mut self) -> bool;
     /// Standby no longer listens: whatever it still has queued is void. Called
@@ -325,10 +442,15 @@ pub(crate) struct StandbyController {
     pauses: PauseSet,
     owner: Option<Owner>,
     listening: bool,
+    /// The indicator was asked for and does not show yet, so the microphone
+    /// is still closed. Holds whether to play the on tone once it opens.
+    waiting: Option<bool>,
     /// It has the model and the stream, also while a recording uses them.
     holds: bool,
     /// The last state logged.
     logged: StandbyState,
+    /// The last presence the host was told.
+    told: Option<Presence>,
 }
 
 impl StandbyController {
@@ -338,8 +460,18 @@ impl StandbyController {
             pauses: PauseSet::default(),
             owner: None,
             listening: false,
+            waiting: None,
             holds: false,
             logged: StandbyState::Off,
+            told: None,
+        }
+    }
+
+    fn presence(&self) -> Presence {
+        match (self.on, self.pauses.is_empty()) {
+            (false, _) => Presence::Off,
+            (true, true) => Presence::On,
+            (true, false) => Presence::Paused,
         }
     }
 
@@ -451,8 +583,25 @@ impl StandbyController {
         self.settle(host, true);
     }
 
-    /// Runs `change` with standby's microphone closed, then listens again. If
-    /// a recording has the microphone, `change` deals with that itself.
+    /// The tray item: pauses standby, or ends the pause.
+    pub(crate) fn toggle(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+        if self.pauses.is_empty() {
+            self.pause(PauseReason::Tray, host);
+        } else {
+            self.resume(host);
+        }
+    }
+
+    /// Stops listening if the indicator is gone.
+    pub(crate) fn check_indicator(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+        if self.listening {
+            self.settle(host, false);
+        }
+    }
+
+    /// Runs `change` with standby's microphone closed, then listens again (as
+    /// soon as the indicator is back). If a recording has the microphone,
+    /// `change` deals with that itself.
     fn around_microphone_change<T>(
         &mut self,
         host: &mut (impl StandbyHost + ?Sized),
@@ -478,17 +627,35 @@ impl StandbyController {
         if self.apply(host, announce) {
             host.play(StandbySound::Off);
         }
-        self.log_state(host);
+        self.tell(host);
     }
 
     fn settle_after_error(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
         self.apply(host, true);
+        self.tell(host);
+    }
+
+    fn tell(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+        let presence = self.presence();
+        if self.told != Some(presence) {
+            self.told = Some(presence);
+            host.presence(presence);
+        }
         self.log_state(host);
     }
 
     /// Returns whether the microphone failed to open.
     fn apply(&mut self, host: &mut (impl StandbyHost + ?Sized), announce: bool) -> bool {
         let wanted = self.state() == StandbyState::Standby;
+        if !wanted && self.waiting.take().is_some() {
+            host.hide_indicator();
+        }
+        if self.listening && wanted && host.indicator() == Shown::No {
+            host.stop_listening();
+            self.listening = false;
+            self.lose_indicator(host);
+            return false;
+        }
         if self.listening && !wanted {
             host.stop_listening();
             self.listening = false;
@@ -502,11 +669,19 @@ impl StandbyController {
         if wanted == self.listening {
             return false;
         }
+        // Never listen without a visible sign.
+        let waited = self.waiting.take();
+        let announce = announce || waited == Some(true);
         if !host.show_indicator() {
-            // Never listen without a visible sign.
-            self.on = false;
-            self.release_unless_active(host);
-            host.log("refused reason=no_indicator");
+            if host.indicator() == Shown::Pending {
+                self.waiting = Some(announce);
+            } else if waited.is_some() {
+                self.lose_indicator(host);
+            } else {
+                self.on = false;
+                self.release_unless_active(host);
+                host.log("refused reason=no_indicator");
+            }
             return false;
         }
         if !host.start_listening() {
@@ -527,6 +702,16 @@ impl StandbyController {
         false
     }
 
+    /// The indicator did not come up, or is gone: standby goes off, and the
+    /// tone says so because nothing on the screen can.
+    fn lose_indicator(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+        self.on = false;
+        self.release_unless_active(host);
+        host.hide_indicator();
+        host.log("refused reason=no_indicator");
+        host.play(StandbySound::Off);
+    }
+
     /// Gives up the microphone and the model once standby is paused or off. A
     /// recording alone changes nothing: standby wants both right after it.
     fn release_unless_active(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
@@ -541,7 +726,7 @@ impl StandbyController {
     /// their own lines.
     fn log_state(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
         let state = self.state();
-        if state == self.logged {
+        if state == self.logged || self.waiting.is_some() {
             return;
         }
         match state {
@@ -601,6 +786,16 @@ impl Slot {
         if running.controller.state() == StandbyState::Off {
             *slot = None;
         }
+    }
+
+    /// Pauses or resumes. False if nothing runs.
+    fn toggle(&self) -> bool {
+        let mut runs = false;
+        self.with(|controller, host| {
+            runs = true;
+            controller.toggle(host);
+        });
+        runs
     }
 
     fn around_microphone_change<T>(&self, change: impl FnOnce() -> T) -> T {
@@ -1019,6 +1214,8 @@ trait WorkerHost {
     fn now(&self) -> Instant;
     /// The `standby_enabled` setting.
     fn enabled(&self) -> bool;
+    /// Makes sure the indicator is still there.
+    fn check_indicator(&mut self) {}
     /// The `jarvis_enabled` setting.
     fn jarvis_on(&self) -> bool;
     fn config(&self) -> Arc<Config>;
@@ -1089,6 +1286,7 @@ impl Worker {
     fn tick(&mut self, host: &mut impl WorkerHost) -> bool {
         self.stats
             .log_if_due(host.now(), |code, numbers| host.log(code, numbers));
+        host.check_indicator();
         host.enabled()
     }
 
@@ -1209,9 +1407,32 @@ struct AppHost {
     /// The id of the capture that listens now; 0: none.
     current: Arc<AtomicU64>,
     last_id: u64,
+    /// The request for the indicator, while it should show.
+    shows: Option<u64>,
+    presence: Presence,
 }
 
 impl AppHost {
+    /// Records what the tray and the overlay should show, and has another
+    /// thread see to it. This one holds standby's lock, which the main thread
+    /// may be waiting for, so it must not wait for the main thread. It may
+    /// also be the main thread, which must not wait for the managers the tray
+    /// menu asks.
+    fn post_indicator(&self) {
+        tray::want_standby(&self.app, tray_state(self.shows, self.presence));
+        overlay::want_standby_pill(self.shows);
+        let app = self.app.clone();
+        let spawned = std::thread::Builder::new()
+            .name("standby-indicator".into())
+            .spawn(move || {
+                tray::sync_tray(&app);
+                overlay::sync_standby_pill(&app);
+            });
+        if let (Err(_), Some(request)) = (spawned, self.shows) {
+            tray_answers(&self.app, request, false);
+        }
+    }
+
     fn recorder(&self) -> Arc<AudioRecordingManager> {
         Arc::clone(&self.app.state::<Arc<AudioRecordingManager>>())
     }
@@ -1222,13 +1443,33 @@ impl AppHost {
 }
 
 impl StandbyHost for AppHost {
-    /// There is no indicator yet, so standby refuses to start. Batch 2c: the
-    /// overlay pill and the tray state.
     fn show_indicator(&mut self) -> bool {
-        false
+        if self.shows.is_none() {
+            self.shows = Some(indicator().ask());
+            self.post_indicator();
+        }
+        self.indicator() == Shown::Yes
     }
 
-    fn hide_indicator(&mut self) {}
+    fn hide_indicator(&mut self) {
+        if self.shows.take().is_some() {
+            indicator().forget();
+            self.post_indicator();
+        }
+    }
+
+    fn indicator(&mut self) -> Shown {
+        let state = indicator().state();
+        if state == Shown::Yes && !overlay::has_window(&self.app) {
+            return Shown::No;
+        }
+        state
+    }
+
+    fn presence(&mut self, presence: Presence) {
+        self.presence = presence;
+        self.post_indicator();
+    }
 
     fn start_listening(&mut self) -> bool {
         let config = voice_rules_file::config(&self.app);
@@ -1296,6 +1537,16 @@ impl StandbyHost for AppHost {
     }
 }
 
+/// The tray's standby state, while `shows` is the indicator's request.
+fn tray_state(shows: Option<u64>, presence: Presence) -> StandbyTray {
+    match (shows, presence) {
+        (Some(request), _) => StandbyTray::Listening(request),
+        (None, Presence::On) => StandbyTray::On,
+        (None, Presence::Paused) => StandbyTray::Paused,
+        (None, Presence::Off) => StandbyTray::Off,
+    }
+}
+
 /// The real [`WorkerHost`].
 struct AppWorker {
     app: AppHandle,
@@ -1324,6 +1575,12 @@ impl WorkerHost for AppWorker {
 
     fn enabled(&self) -> bool {
         is_enabled(&self.app)
+    }
+
+    fn check_indicator(&mut self) {
+        STANDBY.with_run(self.run, |controller, host| {
+            controller.check_indicator(host)
+        });
     }
 
     fn jarvis_on(&self) -> bool {
@@ -1409,6 +1666,9 @@ fn is_enabled(app: &AppHandle) -> bool {
     get_settings(app).standby_enabled
 }
 
+/// [`start`] asked for standby, and [`ready`] has not run yet.
+static STARTING: AtomicBool = AtomicBool::new(false);
+
 /// Turns standby on, if the setting says so: loads the model, then has the
 /// coordinator call [`ready`]. Returns at once.
 pub(crate) fn start(app: &AppHandle) {
@@ -1424,6 +1684,7 @@ pub(crate) fn start(app: &AppHandle) {
                 model.initiate_model_load(true);
                 model.wait_for_model_load();
             }
+            STARTING.store(true, Ordering::SeqCst);
             if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
                 coordinator.notify_standby_ready();
             }
@@ -1433,10 +1694,14 @@ pub(crate) fn start(app: &AppHandle) {
     }
 }
 
-/// Starts the worker and turns the controller on. On the coordinator's thread;
-/// `busy`: something is recording or processing, so standby waits for its end.
+/// Starts the worker and turns the controller on, if [`start`] asked for it
+/// (the other caller is [`answer`]). On the coordinator's thread; `busy`:
+/// something is recording or processing, so standby waits for its end.
 pub(crate) fn ready(app: &AppHandle, busy: bool) {
     static RUNS: AtomicU64 = AtomicU64::new(0);
+    if !STARTING.swap(false, Ordering::SeqCst) {
+        return;
+    }
     let mut slot = STANDBY.lock();
     if slot.is_some() || !is_enabled(app) {
         return;
@@ -1462,6 +1727,8 @@ pub(crate) fn ready(app: &AppHandle, busy: bool) {
         captures,
         current,
         last_id: 0,
+        shows: None,
+        presence: Presence::Off,
     };
     let mut controller = StandbyController::new();
     if busy {
@@ -1500,19 +1767,28 @@ pub(crate) fn stop() {
     STANDBY.with(|controller, host| controller.disable(host));
 }
 
-/// The user pauses standby, from the tray.
-pub(crate) fn pause() {
-    STANDBY.with(|controller, host| controller.pause(PauseReason::Tray, host));
-}
-
-/// The user resumes standby, after a pause from the tray or by voice.
-pub(crate) fn resume() {
-    STANDBY.with(|controller, host| controller.resume(host));
+/// The tray's "Standby" item was clicked: pauses standby, or resumes it after
+/// a pause from the tray or by voice. If standby is off because it could not
+/// start or had to stop, tries again. Returns at once: the main thread calls.
+pub(crate) fn tray_clicked(app: &AppHandle) {
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("standby-tray".into())
+        .spawn(move || {
+            if !STANDBY.toggle() {
+                start(&app);
+            }
+            // The click flipped the item's check mark, whatever came of it.
+            tray::rebuild_tray_menu(&app);
+        });
+    if spawned.is_err() {
+        standby_log("tray_thread_failed", &[]);
+    }
 }
 
 /// Runs `change`, which reopens the microphone or refuses while it is in use,
-/// with standby's microphone closed. Standby is back when this returns. Not
-/// while the caller holds one of the recorder's locks.
+/// with standby's microphone closed. Standby is back as soon as its indicator
+/// is. Not while the caller holds one of the recorder's locks.
 pub(crate) fn around_microphone_change<T>(change: impl FnOnce() -> T) -> T {
     STANDBY.around_microphone_change(change)
 }
@@ -1536,6 +1812,11 @@ mod tests {
         lost: bool,
         /// A recording has the microphone.
         taken: bool,
+        /// The tray and the overlay have not answered yet.
+        pending: bool,
+        /// The indicator went away after it showed.
+        vanished: bool,
+        told: Vec<Presence>,
         released: Vec<bool>,
         calls: Vec<&'static str>,
         sounds: Vec<StandbySound>,
@@ -1545,8 +1826,20 @@ mod tests {
     impl StandbyHost for FakeHost {
         fn show_indicator(&mut self) -> bool {
             self.calls.push("show");
-            self.shown = !self.no_indicator;
+            self.shown = !self.no_indicator && !self.pending;
             self.shown
+        }
+        fn indicator(&mut self) -> Shown {
+            if self.no_indicator || self.vanished {
+                Shown::No
+            } else if self.pending {
+                Shown::Pending
+            } else {
+                Shown::Yes
+            }
+        }
+        fn presence(&mut self, presence: Presence) {
+            self.told.push(presence);
         }
         fn hide_indicator(&mut self) {
             assert!(!self.open, "hidden while the microphone is open");
@@ -1645,6 +1938,243 @@ mod tests {
         assert_eq!(host.calls, ["show"], "the microphone never opened");
         assert!(host.sounds.is_empty());
         assert_eq!(host.log, ["refused reason=no_indicator"]);
+    }
+
+    // ---- the indicator
+
+    #[test]
+    fn the_microphone_waits_until_the_indicator_shows() {
+        let mut host = FakeHost {
+            pending: true,
+            ..FakeHost::default()
+        };
+        let mut c = StandbyController::new();
+        c.enable(&mut host, true);
+        c.coordinator_idle(&mut host);
+        assert_eq!(host.calls, ["show", "show"], "asked, not opened");
+        assert!(host.sounds.is_empty() && host.log.is_empty());
+        host.pending = false;
+        c.coordinator_idle(&mut host);
+        assert!(host.open && host.shown);
+        assert_eq!(host.sounds(), [StandbySound::On], "only now");
+        assert_eq!(host.log, ["state=standby"]);
+
+        // After a dictation it waits again, and comes back without a tone.
+        c.recording_started(Owner::Recording, &mut host);
+        host.pending = true;
+        c.coordinator_idle(&mut host);
+        assert!(!host.open);
+        host.pending = false;
+        c.coordinator_idle(&mut host);
+        assert!(host.open && host.sounds.is_empty());
+    }
+
+    #[test]
+    fn an_indicator_that_fails_to_come_up_turns_standby_off_with_the_tone() {
+        let mut host = FakeHost {
+            pending: true,
+            ..FakeHost::default()
+        };
+        let mut c = StandbyController::new();
+        c.enable(&mut host, true);
+        host.no_indicator = true;
+        c.coordinator_idle(&mut host);
+        assert_eq!(c.state(), StandbyState::Off);
+        assert_eq!(host.calls, ["show", "show", "hide"], "never opened");
+        assert_eq!(host.sounds(), [StandbySound::Off]);
+        assert_eq!(host.log, ["refused reason=no_indicator"]);
+        assert_eq!(host.told, [Presence::On, Presence::Off]);
+    }
+
+    #[test]
+    fn a_lost_indicator_stops_the_listening() {
+        type Look = fn(&mut StandbyController, &mut FakeHost);
+        let looks: [Look; 2] = [
+            |c, host| c.coordinator_idle(host),
+            |c, host| c.check_indicator(host),
+        ];
+        for look in looks {
+            let (mut c, mut host) = listening();
+            look(&mut c, &mut host);
+            assert!(host.open && host.calls.is_empty(), "nothing is wrong");
+            host.vanished = true;
+            look(&mut c, &mut host);
+            assert_eq!(c.state(), StandbyState::Off);
+            assert_eq!(host.calls, ["close", "hide"]);
+            assert_eq!(host.released, [true]);
+            assert_eq!(host.sounds(), [StandbySound::Off]);
+            assert_eq!(host.log, ["refused reason=no_indicator", "state=off"]);
+            c.coordinator_idle(&mut host);
+            c.resume(&mut host);
+            assert!(!host.open, "it stays off");
+        }
+    }
+
+    #[test]
+    fn an_indicator_nobody_needs_any_more_is_taken_back() {
+        let acts: [fn(&mut StandbyController, &mut FakeHost); 3] = [
+            |c, host| c.recording_started(Owner::Session, host),
+            |c, host| c.pause(Tray, host),
+            |c, host| c.disable(host),
+        ];
+        for act in acts {
+            let mut host = FakeHost {
+                pending: true,
+                ..FakeHost::default()
+            };
+            let mut c = StandbyController::new();
+            c.enable(&mut host, true);
+            act(&mut c, &mut host);
+            assert_eq!(host.calls, ["show", "hide"]);
+            assert!(host.sounds.is_empty(), "it never listened");
+        }
+    }
+
+    #[test]
+    fn the_tray_item_pauses_and_resumes() {
+        let (mut c, mut host) = listening();
+        c.toggle(&mut host);
+        assert_eq!(c.state(), paused(&[Tray]));
+        assert_eq!(host.sounds(), [StandbySound::Off]);
+        c.toggle(&mut host);
+        assert_eq!(c.state(), StandbyState::Standby);
+        assert_eq!(host.sounds(), [StandbySound::On]);
+        // Also after "Jarvis, stop listening".
+        c.pause(Voice, &mut host);
+        c.toggle(&mut host);
+        assert_eq!(c.state(), StandbyState::Standby);
+        assert_eq!(
+            host.told,
+            [
+                Presence::Paused,
+                Presence::On,
+                Presence::Paused,
+                Presence::On
+            ]
+        );
+        // During a dictation it shows at once and counts when that ends.
+        c.recording_started(Owner::Recording, &mut host);
+        host.told.clear();
+        c.toggle(&mut host);
+        assert_eq!(host.told, [Presence::Paused]);
+        c.coordinator_idle(&mut host);
+        assert!(!host.open);
+
+        assert!(!Slot(Mutex::new(None)).toggle(), "nothing runs");
+    }
+
+    #[test]
+    fn the_tray_says_what_standby_does() {
+        let request = Some(4);
+        for presence in [Presence::Off, Presence::On, Presence::Paused] {
+            assert_eq!(tray_state(request, presence), StandbyTray::Listening(4));
+        }
+        assert_eq!(tray_state(None, Presence::Off), StandbyTray::Off);
+        assert_eq!(tray_state(None, Presence::On), StandbyTray::On);
+        assert_eq!(tray_state(None, Presence::Paused), StandbyTray::Paused);
+    }
+
+    #[test]
+    fn the_indicator_shows_once_the_tray_and_the_pill_do() {
+        let mut i = Indicator::default();
+        let first = i.ask();
+        assert_ne!(first, 0, "0 means no request");
+        assert_eq!(i.state(), Shown::Pending);
+        assert!(!i.answer(first, Part::Tray, true), "still pending");
+        assert!(i.answer(first, Part::Pill, true));
+        assert_eq!(i.state(), Shown::Yes);
+        assert!(!i.answer(first, Part::Pill, true), "nothing new");
+        // Either one can fail, also later.
+        assert!(i.answer(first, Part::Tray, false));
+        assert_eq!(i.state(), Shown::No);
+
+        // An answer to an earlier request says nothing about this one.
+        let second = i.ask();
+        assert!(!i.answer(first, Part::Tray, true));
+        assert!(!i.answer(first, Part::Pill, true));
+        assert_eq!(i.state(), Shown::Pending);
+        assert!(i.answer(second, Part::Pill, false), "one is enough");
+        assert_eq!(i.state(), Shown::No);
+        i.forget();
+        assert!(!i.answer(second, Part::Tray, true));
+        assert_eq!(i.state(), Shown::Pending);
+    }
+
+    /// Posts its requests like [`AppHost`], to a main thread the test plays.
+    struct PostingHost {
+        main_thread: mpsc::Sender<u64>,
+        indicator: Arc<Mutex<Indicator>>,
+        shows: bool,
+        open: Arc<AtomicBool>,
+    }
+
+    impl StandbyHost for PostingHost {
+        fn show_indicator(&mut self) -> bool {
+            if !self.shows {
+                self.shows = true;
+                let request = self.indicator.lock().unwrap().ask();
+                self.main_thread.send(request).unwrap();
+            }
+            self.indicator() == Shown::Yes
+        }
+        fn indicator(&mut self) -> Shown {
+            self.indicator.lock().unwrap().state()
+        }
+        fn hide_indicator(&mut self) {
+            self.shows = false;
+            self.indicator.lock().unwrap().forget();
+        }
+        fn start_listening(&mut self) -> bool {
+            self.open.store(true, Ordering::SeqCst);
+            true
+        }
+        fn stop_listening(&mut self) {
+            self.open.store(false, Ordering::SeqCst);
+        }
+        fn play(&mut self, _: StandbySound) {}
+        fn log(&mut self, _: &'static str) {}
+    }
+
+    #[test]
+    fn showing_the_indicator_never_waits_for_the_main_thread() {
+        let (main_thread, requests) = mpsc::channel();
+        let indicator = Arc::new(Mutex::new(Indicator::default()));
+        let open = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(Slot(Mutex::new(Some(Running {
+            run: 1,
+            controller: StandbyController::new(),
+            host: Box::new(PostingHost {
+                main_thread,
+                indicator: Arc::clone(&indicator),
+                shows: false,
+                open: Arc::clone(&open),
+            }),
+        }))));
+        // This main thread gets to a request only once standby's lock is free,
+        // so waiting for it with the lock held would never end.
+        let (answered, answers) = mpsc::channel();
+        let its_slot = Arc::clone(&slot);
+        let its_indicator = Arc::clone(&indicator);
+        std::thread::spawn(move || {
+            for request in requests {
+                drop(its_slot.lock());
+                let mut indicator = its_indicator.lock().unwrap();
+                indicator.answer(request, Part::Tray, true);
+                indicator.answer(request, Part::Pill, true);
+                answered.send(()).unwrap();
+            }
+        });
+        let its_slot = Arc::clone(&slot);
+        let (returned, returns) = mpsc::channel();
+        std::thread::spawn(move || {
+            its_slot.with(|c, host| c.enable(host, true));
+            returned.send(()).unwrap();
+        });
+        let soon = Duration::from_secs(10);
+        returns.recv_timeout(soon).expect("it waited");
+        answers.recv_timeout(soon).expect("no answer");
+        slot.with(|c, host| c.coordinator_idle(host));
+        assert!(open.load(Ordering::SeqCst), "listens once it shows");
     }
 
     #[test]

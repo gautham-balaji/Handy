@@ -326,6 +326,9 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 transcription_manager.request_unload();
                 log::info!("Model unloaded via tray.");
             }
+            "standby" => {
+                standby::tray_clicked(app);
+            }
             "cancel" => {
                 use crate::utils::cancel_current_operation;
 

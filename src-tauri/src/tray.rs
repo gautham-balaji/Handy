@@ -42,13 +42,75 @@ pub enum TrayIconState {
     Idle,
     Recording,
     Transcribing,
+    /// handy-voice: standby listens for "Hey Jarvis". Only ever shown, never
+    /// set: see [`StandbyTray`].
+    Standby,
 }
 
 impl TrayIconState {
     /// Recording and Transcribing share the same menu ("Cancel" instead of the
     /// model submenu), so only the idle/busy distinction matters for the menu.
+    /// Standby is not busy: nobody is dictating.
     fn is_busy(self) -> bool {
-        self != TrayIconState::Idle
+        matches!(self, TrayIconState::Recording | TrayIconState::Transcribing)
+    }
+}
+
+/// handy-voice: standby, as the tray shows it. Kept apart from the recording
+/// state, so a dictation that sets the tray to Idle late can't hide it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StandbyTray {
+    #[default]
+    Off,
+    /// On, but a recording has the microphone.
+    On,
+    Paused,
+    /// Listening, or about to: [`crate::standby`] waits for the tray's answer
+    /// to this request.
+    Listening(u64),
+}
+
+impl StandbyTray {
+    /// What the icon shows. Standby listens only while nothing records, so
+    /// then it's the one to show.
+    fn icon_state(self, recording: TrayIconState) -> TrayIconState {
+        match self {
+            StandbyTray::Listening(_) => TrayIconState::Standby,
+            _ => recording,
+        }
+    }
+
+    /// The menu's part of it; `None` (no item) unless `standby_enabled`.
+    fn menu(self, enabled: bool) -> Option<StandbyMenu> {
+        enabled.then_some(match self {
+            StandbyTray::Off => StandbyMenu::Off,
+            StandbyTray::On => StandbyMenu::On,
+            StandbyTray::Paused => StandbyMenu::Paused,
+            StandbyTray::Listening(_) => StandbyMenu::Listening,
+        })
+    }
+}
+
+/// The "Standby" item and the standby part of the tooltip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StandbyMenu {
+    Off,
+    On,
+    Paused,
+    Listening,
+}
+
+impl StandbyMenu {
+    fn checked(self) -> bool {
+        matches!(self, StandbyMenu::On | StandbyMenu::Listening)
+    }
+
+    fn tooltip(self, strings: &crate::tray_i18n::TrayStrings) -> Option<&str> {
+        match self {
+            StandbyMenu::Listening => Some(&strings.standby_listening),
+            StandbyMenu::Paused => Some(&strings.standby_paused),
+            StandbyMenu::Off | StandbyMenu::On => None,
+        }
     }
 }
 
@@ -72,6 +134,8 @@ struct MenuInputs {
     update_checks_enabled: bool,
     /// The language submenu, when the selected model has languages to pick.
     language: Option<LanguageMenu>,
+    /// The "Standby" item, when the setting is on.
+    standby: Option<StandbyMenu>,
 }
 
 /// What the language submenu shows: `(code, name)` entries, with codes as
@@ -100,6 +164,10 @@ struct TrayDesired {
 struct TrayInner {
     /// Intent set by [`set_tray_state`].
     icon_state: TrayIconState,
+    /// Intent set by [`want_standby`].
+    standby: StandbyTray,
+    /// The standby state `desired` was computed from.
+    desired_standby: StandbyTray,
     /// Latest computed snapshot, waiting to be (or just) applied.
     desired: Option<TrayDesired>,
     /// Icon the native tray currently shows. Only updated when `set_icon`
@@ -127,6 +195,8 @@ impl TrayState {
     pub fn new() -> Self {
         Self(Mutex::new(TrayInner {
             icon_state: TrayIconState::Idle,
+            standby: StandbyTray::Off,
+            desired_standby: StandbyTray::Off,
             desired: None,
             applied_icon: None,
             applied_menu: None,
@@ -224,15 +294,23 @@ pub fn get_icon_path(theme: AppTheme, state: TrayIconState, badge: bool) -> &'st
     match (theme, state) {
         // Dark theme uses light icons
         (AppTheme::Dark, TrayIconState::Idle) => "resources/tray_idle.png",
-        (AppTheme::Dark, TrayIconState::Recording) => "resources/tray_recording.png",
+        // Standby has no icons of its own yet and uses the recording ones: the
+        // microphone is open. The tooltip tells them apart.
+        (AppTheme::Dark, TrayIconState::Recording | TrayIconState::Standby) => {
+            "resources/tray_recording.png"
+        }
         (AppTheme::Dark, TrayIconState::Transcribing) => "resources/tray_transcribing.png",
         // Light theme uses dark icons
         (AppTheme::Light, TrayIconState::Idle) => "resources/tray_idle_dark.png",
-        (AppTheme::Light, TrayIconState::Recording) => "resources/tray_recording_dark.png",
+        (AppTheme::Light, TrayIconState::Recording | TrayIconState::Standby) => {
+            "resources/tray_recording_dark.png"
+        }
         (AppTheme::Light, TrayIconState::Transcribing) => "resources/tray_transcribing_dark.png",
         // Colored theme uses pink icons (for Linux)
         (AppTheme::Colored, TrayIconState::Idle) => "resources/handy.png",
-        (AppTheme::Colored, TrayIconState::Recording) => "resources/recording.png",
+        (AppTheme::Colored, TrayIconState::Recording | TrayIconState::Standby) => {
+            "resources/recording.png"
+        }
         (AppTheme::Colored, TrayIconState::Transcribing) => "resources/transcribing.png",
     }
 }
@@ -247,6 +325,14 @@ pub fn set_tray_state(app: &AppHandle, state: TrayIconState) {
 pub fn dictation_in_progress(app: &AppHandle) -> bool {
     app.try_state::<TrayState>()
         .is_some_and(|state| state.lock().icon_state.is_busy())
+}
+
+/// handy-voice: records what standby shows, for the [`sync_tray`] that must
+/// follow. Only that is done here, so it never waits for anything.
+pub fn want_standby(app: &AppHandle, standby: StandbyTray) {
+    if let Some(state) = app.try_state::<TrayState>() {
+        state.lock().standby = standby;
+    }
 }
 
 /// Re-syncs the tray after something other than the recording state changed
@@ -286,11 +372,11 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
 
     // Record intent and claim a sequence number in one critical section, so
     // sequence order == the order in which state changes were requested.
-    let (seq, icon_state) = {
+    let (seq, icon_state, standby) = {
         let mut inner = state.lock();
         update(&mut inner);
         inner.next_seq += 1;
-        (inner.next_seq, inner.icon_state)
+        (inner.next_seq, inner.icon_state, inner.standby)
     };
 
     // Tray not built yet (early secure-input monitor callbacks). The intent
@@ -299,7 +385,7 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
         return;
     }
 
-    let desired = compute_desired(app, icon_state);
+    let desired = compute_desired(app, icon_state, standby);
 
     // Decode the icon off the main thread, once per path, outside the lock.
     let needs_icon = !state.lock().icons.contains_key(desired.icon_path);
@@ -333,6 +419,7 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
             return;
         }
         inner.desired = Some(desired);
+        inner.desired_standby = standby;
         inner.desired_seq = seq;
         // If an apply is already pending it will read the snapshot we just
         // stored; otherwise schedule one.
@@ -346,7 +433,8 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
     }
 }
 
-fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
+fn compute_desired(app: &AppHandle, recording: TrayIconState, standby: StandbyTray) -> TrayDesired {
+    let icon_state = standby.icon_state(recording);
     let settings = settings::get_settings(app);
     let theme = get_current_theme(app);
     let secure_input = crate::secure_input::tray_warning_active(app);
@@ -394,6 +482,7 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
             locale: settings.app_language,
             update_checks_enabled: settings.update_checks_enabled,
             language,
+            standby: standby.menu(settings.standby_enabled),
         },
     }
 }
@@ -516,8 +605,22 @@ fn post_apply(app: &AppHandle) {
         // any, doesn't wait forever for an apply that will never run.
         error!("Failed to dispatch tray update to the main thread: {err}");
         if let Some(state) = app.try_state::<TrayState>() {
-            state.lock().pending = false;
+            let standby = {
+                let mut inner = state.lock();
+                inner.pending = false;
+                inner.desired_standby
+            };
+            answer_standby(app, standby, false);
         }
+    }
+}
+
+/// handy-voice: tells standby whether the tray now shows that it listens;
+/// without that it must not listen. A hidden tray can't show anything (and
+/// Windows refuses to change its icon), so there the overlay has to do.
+fn answer_standby(app: &AppHandle, standby: StandbyTray, applied: bool) {
+    if let StandbyTray::Listening(request) = standby {
+        crate::standby::tray_answers(app, request, applied || !tray_enabled_for(app));
     }
 }
 
@@ -531,20 +634,23 @@ fn apply_on_main(app: &AppHandle) {
     };
 
     let started = Instant::now();
-    let (desired, icon, icon_changed, menu_changed) = {
+    let (desired, standby, icon, icon_changed, menu_changed) = {
         let mut inner = state.lock();
         inner.pending = false;
         let Some(desired) = inner.desired.clone() else {
             return;
         };
+        let standby = inner.desired_standby;
         let icon_changed = inner.applied_icon != Some(desired.icon_path);
         let menu_changed = inner.applied_menu.as_ref() != Some(&desired.menu);
         if !icon_changed && !menu_changed {
             trace!("tray apply: nothing changed");
+            drop(inner);
+            answer_standby(app, standby, true);
             return;
         }
         let icon = inner.icons.get(desired.icon_path).cloned();
-        (desired, icon, icon_changed, menu_changed)
+        (desired, standby, icon, icon_changed, menu_changed)
     };
 
     // Each part is recorded as applied only if its native call succeeded, so a
@@ -591,6 +697,11 @@ fn apply_on_main(app: &AppHandle) {
             inner.applied_menu = Some(desired.menu.clone());
         }
     }
+    answer_standby(
+        app,
+        standby,
+        icon_ok == icon_changed && menu_ok == menu_changed,
+    );
 
     debug!(
         "tray apply: icon={} menu={} busy={} took={:?}",
@@ -783,6 +894,23 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
     }
     if position > 2 {
         menu.insert(&separator()?, position)?;
+        position += 1;
+    }
+
+    if let Some(standby) = inputs.standby {
+        let item = CheckMenuItem::with_id(
+            app,
+            "standby",
+            &strings.standby,
+            true,
+            standby.checked(),
+            None::<&str>,
+        )?;
+        menu.insert(&item, position)?;
+        menu.insert(&separator()?, position + 1)?;
+        if let Some(text) = standby.tooltip(&strings) {
+            tooltip = format!("{tooltip} — {text}");
+        }
     }
 
     Ok((menu, tooltip))
@@ -934,7 +1062,7 @@ mod startup_tests {
 mod tests {
     use super::{
         get_icon_path, language_menu, last_transcript_text, load_tray_icon, AppTheme, MenuInputs,
-        TrayDesired, TrayIconState,
+        StandbyMenu, StandbyTray, TrayDesired, TrayIconState,
     };
     use crate::managers::history::HistoryEntry;
     use crate::managers::model::{ModelInfo, ModelSource};
@@ -1059,6 +1187,7 @@ mod tests {
             locale: "en".to_string(),
             update_checks_enabled: true,
             language: None,
+            standby: None,
         }
     }
 
@@ -1116,6 +1245,82 @@ mod tests {
                 get_icon_path(theme.clone(), TrayIconState::Recording, true),
                 get_icon_path(theme, TrayIconState::Recording, false)
             );
+        }
+    }
+
+    #[test]
+    fn standby_is_not_busy() {
+        // Busy holds back file transcriptions and offers "Cancel".
+        assert!(!TrayIconState::Standby.is_busy());
+        assert!(!TrayIconState::Idle.is_busy());
+        assert!(TrayIconState::Recording.is_busy());
+        assert!(TrayIconState::Transcribing.is_busy());
+    }
+
+    #[test]
+    fn only_listening_standby_changes_the_icon() {
+        use TrayIconState::*;
+        for recording in [Idle, Recording, Transcribing] {
+            for standby in [StandbyTray::Off, StandbyTray::On, StandbyTray::Paused] {
+                assert_eq!(standby.icon_state(recording), recording);
+            }
+            // Also when a late dictation says Idle, or has not said it yet.
+            assert_eq!(StandbyTray::Listening(1).icon_state(recording), Standby);
+        }
+    }
+
+    #[test]
+    fn standby_looks_unlike_idle_and_its_icons_exist() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for theme in [AppTheme::Dark, AppTheme::Light, AppTheme::Colored] {
+            let standby = get_icon_path(theme.clone(), TrayIconState::Standby, false);
+            assert!(root.join(standby).is_file(), "{standby} is missing");
+            for badge in [false, true] {
+                let idle = get_icon_path(theme.clone(), TrayIconState::Idle, badge);
+                assert_ne!(standby, idle);
+                // A notice never hides that the microphone is open.
+                assert_eq!(
+                    get_icon_path(theme.clone(), TrayIconState::Standby, badge),
+                    standby
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_standby_item_exists_only_when_the_setting_is_on() {
+        for (standby, menu, checked) in [
+            (StandbyTray::Off, StandbyMenu::Off, false),
+            (StandbyTray::On, StandbyMenu::On, true),
+            (StandbyTray::Paused, StandbyMenu::Paused, false),
+            (StandbyTray::Listening(7), StandbyMenu::Listening, true),
+        ] {
+            assert_eq!(standby.menu(false), None);
+            assert_eq!(standby.menu(true), Some(menu));
+            assert_eq!(menu.checked(), checked, "{menu:?}");
+        }
+        // A new request alone is no reason to rebuild the menu.
+        assert_eq!(
+            StandbyTray::Listening(1).menu(true),
+            StandbyTray::Listening(2).menu(true)
+        );
+    }
+
+    #[test]
+    fn every_language_has_the_standby_strings() {
+        for (language, strings) in crate::tray_i18n::TRANSLATIONS.iter() {
+            assert!(!strings.standby.is_empty(), "{language}");
+            let listening = StandbyMenu::Listening.tooltip(strings).unwrap();
+            assert!(listening.contains("Hey Jarvis"), "{language}");
+            let paused = StandbyMenu::Paused.tooltip(strings).unwrap();
+            assert!(!paused.is_empty() && paused != listening, "{language}");
+            // Windows cuts a tooltip at 127, after the version.
+            let length = super::version_label().encode_utf16().count()
+                + 3
+                + listening.encode_utf16().count();
+            assert!(length <= 127, "{language}: {length}");
+            assert_eq!(StandbyMenu::Off.tooltip(strings), None);
+            assert_eq!(StandbyMenu::On.tooltip(strings), None);
         }
     }
 

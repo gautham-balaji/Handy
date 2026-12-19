@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ קיצורי המקשים חסומים על ידי Secure Input",
     "language": "שפה",
     "autoLanguage": "אוטומטי",
-    "otherLanguages": "שפות אחרות"
+    "otherLanguages": "שפות אחרות",
+    "standby": "המתנה",
+    "standbyListening": "המתנה: מאזין ל-\"Hey Jarvis\"",
+    "standbyPaused": "ההמתנה מושהית"
   },
   "sidebar": {
     "general": "כללי",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "מתמלל...",
     "processing": "מעבד...",
-    "loadingModel": "טוען מודל..."
+    "loadingModel": "טוען מודל...",
+    "standby": "המתנה"
   },
   "secureInput": {
     "blockedWithCulprit_one": "ייתכן ש-{{name}} חוסם קיצור דרך אחד",

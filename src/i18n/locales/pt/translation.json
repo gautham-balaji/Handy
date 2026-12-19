@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Atalhos bloqueados pelo Secure Input",
     "language": "Idioma",
     "autoLanguage": "Automático",
-    "otherLanguages": "Outros idiomas"
+    "otherLanguages": "Outros idiomas",
+    "standby": "Modo de espera",
+    "standbyListening": "Modo de espera: ouvindo \"Hey Jarvis\"",
+    "standbyPaused": "Modo de espera pausado"
   },
   "sidebar": {
     "general": "Geral",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Transcrevendo...",
     "processing": "Processando...",
-    "loadingModel": "Carregando modelo..."
+    "loadingModel": "Carregando modelo...",
+    "standby": "Modo de espera"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} pode estar bloqueando 1 atalho",

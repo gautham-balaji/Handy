@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Dreceres blocades per l'entrada segura",
     "language": "Llengua",
     "autoLanguage": "Automàtica",
-    "otherLanguages": "Altres llengües"
+    "otherLanguages": "Altres llengües",
+    "standby": "Mode d'espera",
+    "standbyListening": "Mode d'espera: escoltant «Hey Jarvis»",
+    "standbyPaused": "Mode d'espera en pausa"
   },
   "sidebar": {
     "general": "General",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "S'està transcrivint...",
     "processing": "S'està processant...",
-    "loadingModel": "S'està carregant el model..."
+    "loadingModel": "S'està carregant el model...",
+    "standby": "Mode d'espera"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} pot estar blocant 1 drecera",

@@ -3,6 +3,7 @@ use crate::notices::Notice;
 use crate::settings;
 use crate::settings::{OverlayPosition, OverlayStyle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
@@ -535,6 +536,7 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
         return;
     }
     OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
+    OVERLAY_NOTICE_SHOWING.store(false, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(is_live_state(state), Ordering::SeqCst);
 
     // The rest queries monitors and the cursor and mutates window geometry. On
@@ -682,6 +684,7 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
         return;
     }
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+    OVERLAY_NOTICE_SHOWING.store(true, Ordering::SeqCst);
 
     let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
     let handle = app_handle.clone();
@@ -779,14 +782,23 @@ static OVERLAY_NOTICE_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Set while the overlay shows a recording or transcribing session.
 static OVERLAY_SESSION_SHOWING: AtomicBool = AtomicBool::new(false);
 
+/// Set while the overlay shows a notice.
+static OVERLAY_NOTICE_SHOWING: AtomicBool = AtomicBool::new(false);
+
 /// Whether the overlay's current session uses the Live window. The style alone
 /// can't say: a model that doesn't stream gets the compact pill under Live too.
 static OVERLAY_SESSION_LIVE: AtomicBool = AtomicBool::new(false);
 
-/// Hides the recording overlay window with fade-out animation
+/// Hides the recording overlay window with fade-out animation. While standby
+/// listens, its pill takes the place of whatever was shown instead.
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+    OVERLAY_NOTICE_SHOWING.store(false, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
+    if after_hide(wanted_standby_pill()) == AfterHide::ShowStandbyPill {
+        sync_standby_pill(app_handle);
+        return;
+    }
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -798,15 +810,201 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
         // Hide the window after a short delay to allow animation to complete,
         // unless a newer session has shown the overlay again by then.
         let window_clone = overlay_window.clone();
+        let handle = app_handle.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) != scheduled_at {
                 log::debug!("Skipping stale overlay hide: a newer session is showing the overlay");
-                return;
+            } else {
+                let _ = window_clone.hide();
             }
-            let _ = window_clone.hide();
+            // Standby may have asked for its pill while this hide was under
+            // way, just before the event or the hide() above.
+            if wanted_standby_pill().is_some() {
+                sync_standby_pill(&handle);
+            }
         });
     }
+}
+
+// ---- handy-voice: the standby pill
+
+const STANDBY_STATE: &str = "standby";
+
+/// The request for the standby pill while standby listens, else 0. The pill
+/// shows for as long as it's set, whatever `overlay_style` says, and nothing
+/// here hides it on a timer.
+static STANDBY_PILL: AtomicU64 = AtomicU64::new(0);
+
+/// The show generation of the pill; it's on screen while this matches
+/// `OVERLAY_SHOW_GENERATION`.
+static STANDBY_PILL_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Asks the overlay page whether it draws the pill. The window may show before
+/// the page listens for events, and an empty window is no indicator.
+const STANDBY_PILL_DRAWN: &str = "document.querySelector('[data-standby]') !== null";
+
+/// When to ask. The page needs a moment to draw, or a few seconds to load when
+/// the app has just started.
+fn pill_checks() -> impl Iterator<Item = Duration> {
+    [20u64, 30, 50, 100, 100, 200, 500]
+        .into_iter()
+        .chain(std::iter::repeat_n(1000, 20))
+        .map(Duration::from_millis)
+}
+
+fn wanted_standby_pill() -> Option<u64> {
+    match STANDBY_PILL.load(Ordering::SeqCst) {
+        0 => None,
+        request => Some(request),
+    }
+}
+
+/// What a hide leaves on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterHide {
+    Nothing,
+    ShowStandbyPill,
+}
+
+/// Whoever hides the overlay may be late: a paste that outlives its dictation,
+/// or the end of a session. None of them may take the pill down.
+fn after_hide(standby_pill: Option<u64>) -> AfterHide {
+    match standby_pill {
+        Some(_) => AfterHide::ShowStandbyPill,
+        None => AfterHide::Nothing,
+    }
+}
+
+/// What [`sync_standby_pill`] does on the main thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PillStep {
+    Show(u64),
+    /// A dictation or a notice is on the overlay. Its end brings the pill.
+    Wait,
+    Hide,
+    Nothing,
+}
+
+fn pill_step(wanted: Option<u64>, covered: bool, on_screen: bool) -> PillStep {
+    match wanted {
+        Some(_) if covered => PillStep::Wait,
+        Some(request) => PillStep::Show(request),
+        None if on_screen => PillStep::Hide,
+        None => PillStep::Nothing,
+    }
+}
+
+/// Records whether the standby pill should show, for the [`sync_standby_pill`]
+/// that must follow. Only that is done here, so it never waits for anything.
+pub fn want_standby_pill(request: Option<u64>) {
+    STANDBY_PILL.store(request.unwrap_or(0), Ordering::SeqCst);
+}
+
+/// Whether there is an overlay window to show the pill in.
+pub fn has_window(app_handle: &AppHandle) -> bool {
+    app_handle.get_webview_window("recording_overlay").is_some()
+}
+
+/// Shows or hides the standby pill, as [`want_standby_pill`] said. Standby is
+/// told once the pill is drawn, or that it can't be.
+pub fn sync_standby_pill(app_handle: &AppHandle) {
+    let handle = app_handle.clone();
+    // On the main thread for the same reason as show_overlay_state.
+    let posted = app_handle.run_on_main_thread(move || {
+        let covered = OVERLAY_SESSION_SHOWING.load(Ordering::SeqCst)
+            || OVERLAY_NOTICE_SHOWING.load(Ordering::SeqCst);
+        match pill_step(wanted_standby_pill(), covered, pill_on_screen()) {
+            PillStep::Show(request) => show_standby_pill_on_main(&handle, request),
+            PillStep::Hide => {
+                STANDBY_PILL_GENERATION.store(u64::MAX, Ordering::SeqCst);
+                hide_recording_overlay(&handle);
+            }
+            PillStep::Wait | PillStep::Nothing => {}
+        }
+    });
+    if let (Err(_), Some(request)) = (posted, wanted_standby_pill()) {
+        crate::standby::pill_answers(app_handle, request, false);
+    }
+}
+
+fn pill_on_screen() -> bool {
+    STANDBY_PILL_GENERATION.load(Ordering::SeqCst) == OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst)
+}
+
+fn show_standby_pill_on_main(app_handle: &AppHandle, request: u64) {
+    if !has_window(app_handle) {
+        crate::standby::pill_answers(app_handle, request, false);
+        return;
+    }
+    show_overlay_state_on_main(app_handle, STANDBY_STATE);
+    let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
+    STANDBY_PILL_GENERATION.store(generation, Ordering::SeqCst);
+
+    let handle = app_handle.clone();
+    let checker = std::thread::Builder::new()
+        .name("standby-pill".into())
+        .spawn(move || check_standby_pill(&handle, request, generation));
+    if checker.is_err() {
+        crate::standby::pill_answers(app_handle, request, false);
+    }
+}
+
+/// Asks the page until it draws the pill of this show, and says so to standby.
+/// Ends early once something else has shown.
+fn check_standby_pill(app_handle: &AppHandle, request: u64, generation: u64) {
+    let drawn = Arc::new(AtomicBool::new(false));
+    let ended = || {
+        drawn.load(Ordering::SeqCst)
+            || wanted_standby_pill() != Some(request)
+            || OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) != generation
+    };
+    for wait in pill_checks() {
+        std::thread::sleep(wait);
+        if ended() {
+            return;
+        }
+        let handle = app_handle.clone();
+        let drawn = Arc::clone(&drawn);
+        let _ = app_handle.run_on_main_thread(move || {
+            ask_for_standby_pill(&handle, request, generation, drawn);
+        });
+    }
+    if !ended() {
+        crate::standby::pill_answers(app_handle, request, false);
+    }
+}
+
+fn ask_for_standby_pill(
+    app_handle: &AppHandle,
+    request: u64,
+    generation: u64,
+    drawn: Arc<AtomicBool>,
+) {
+    let current = move || {
+        wanted_standby_pill() == Some(request)
+            && OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation
+    };
+    let Some(window) = app_handle.get_webview_window("recording_overlay") else {
+        return;
+    };
+    if !current() || !window.is_visible().unwrap_or(false) {
+        return;
+    }
+    let handle = app_handle.clone();
+    let page = window.clone();
+    let _ = window.eval_with_callback(STANDBY_PILL_DRAWN, move |answer| {
+        if !current() || drawn.load(Ordering::SeqCst) {
+            return;
+        }
+        if answer == "true" {
+            drawn.store(true, Ordering::SeqCst);
+            crate::standby::pill_answers(&handle, request, true);
+        } else {
+            // The page may not have been listening yet.
+            let _ = page.emit("show-overlay", STANDBY_STATE);
+        }
+    });
 }
 
 // Cached "overlay is enabled" flag, kept in sync with overlay_style. Avoids
@@ -926,6 +1124,42 @@ mod tests {
     fn a_notice_returns_to_the_recording_pill_while_a_session_listens() {
         assert_eq!(after_notice(false), AfterNotice::Hide);
         assert_eq!(after_notice(true), AfterNotice::ShowRecording);
+    }
+
+    #[test]
+    fn the_standby_pill_survives_a_late_hide() {
+        assert_eq!(after_hide(None), AfterHide::Nothing, "as without standby");
+        assert_eq!(after_hide(Some(3)), AfterHide::ShowStandbyPill);
+    }
+
+    #[test]
+    fn the_standby_pill_waits_for_a_dictation_or_a_notice() {
+        for on_screen in [false, true] {
+            assert_eq!(pill_step(Some(3), false, on_screen), PillStep::Show(3));
+            assert_eq!(pill_step(Some(3), true, on_screen), PillStep::Wait);
+        }
+        for covered in [false, true] {
+            assert_eq!(pill_step(None, covered, true), PillStep::Hide);
+            // Never takes down an overlay that is not the pill.
+            assert_eq!(pill_step(None, covered, false), PillStep::Nothing);
+        }
+    }
+
+    #[test]
+    fn the_standby_pill_is_compact_and_off_by_default() {
+        assert_eq!(
+            overlay_dimensions(STANDBY_STATE),
+            overlay_dimensions("recording")
+        );
+        assert_eq!(wanted_standby_pill(), None);
+        assert!(!pill_on_screen());
+    }
+
+    #[test]
+    fn a_page_that_is_still_loading_gets_time_to_draw_the_pill() {
+        let total: Duration = pill_checks().sum();
+        assert!(total >= Duration::from_secs(20) && total < Duration::from_secs(30));
+        assert!(pill_checks().next().unwrap() <= Duration::from_millis(20));
     }
 
     #[test]

@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Genveje blokeret af Secure Input",
     "language": "Sprog",
     "autoLanguage": "Automatisk",
-    "otherLanguages": "Andre sprog"
+    "otherLanguages": "Andre sprog",
+    "standby": "Standby",
+    "standbyListening": "Standby: lytter efter \"Hey Jarvis\"",
+    "standbyPaused": "Standby er sat på pause"
   },
   "sidebar": {
     "general": "Generelt",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Transskriberer...",
     "processing": "Behandler...",
-    "loadingModel": "Indlæser model..."
+    "loadingModel": "Indlæser model...",
+    "standby": "Standby"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} blokerer muligvis 1 genvej",

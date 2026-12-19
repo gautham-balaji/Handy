@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Skróty zablokowane przez Secure Input",
     "language": "Język",
     "autoLanguage": "Automatycznie",
-    "otherLanguages": "Inne języki"
+    "otherLanguages": "Inne języki",
+    "standby": "Czuwanie",
+    "standbyListening": "Czuwanie: nasłuchuje „Hey Jarvis”",
+    "standbyPaused": "Czuwanie wstrzymane"
   },
   "sidebar": {
     "general": "Ogólne",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Transkrypcja...",
     "processing": "Przetwarzanie...",
-    "loadingModel": "Wczytywanie modelu..."
+    "loadingModel": "Wczytywanie modelu...",
+    "standby": "Czuwanie"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} może blokować 1 skrót",

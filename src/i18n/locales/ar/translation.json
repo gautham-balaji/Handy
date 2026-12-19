@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ الاختصارات محجوبة بواسطة Secure Input",
     "language": "اللغة",
     "autoLanguage": "تلقائي",
-    "otherLanguages": "لغات أخرى"
+    "otherLanguages": "لغات أخرى",
+    "standby": "وضع الاستعداد",
+    "standbyListening": "وضع الاستعداد: يستمع إلى \"Hey Jarvis\"",
+    "standbyPaused": "وضع الاستعداد متوقف مؤقتًا"
   },
   "sidebar": {
     "general": "عام",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "جاري التفريغ...",
     "processing": "جاري المعالجة...",
-    "loadingModel": "جارٍ تحميل النموذج..."
+    "loadingModel": "جارٍ تحميل النموذج...",
+    "standby": "وضع الاستعداد"
   },
   "secureInput": {
     "blockedWithCulprit_one": "قد يحظر {{name}} اختصارًا واحدًا",

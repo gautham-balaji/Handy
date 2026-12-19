@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Zkratky blokuje Secure Input",
     "language": "Jazyk",
     "autoLanguage": "Automaticky",
-    "otherLanguages": "Další jazyky"
+    "otherLanguages": "Další jazyky",
+    "standby": "Pohotovostní režim",
+    "standbyListening": "Pohotovostní režim: poslouchá „Hey Jarvis“",
+    "standbyPaused": "Pohotovostní režim je pozastaven"
   },
   "sidebar": {
     "general": "Obecné",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Přepisuji...",
     "processing": "Zpracovávám...",
-    "loadingModel": "Načítání modelu..."
+    "loadingModel": "Načítání modelu...",
+    "standby": "Pohotovostní režim"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} může blokovat 1 zkratku",

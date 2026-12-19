@@ -21,6 +21,7 @@ type OverlayState =
   | "streaming"
   | "transcribing"
   | "processing"
+  | "standby"
   | "notice"
   | "live_notice";
 
@@ -337,6 +338,17 @@ const RecordingOverlay: React.FC = () => {
     </div>
   );
 
+  // Standby stays up for hours, so nothing in it moves. `data-standby` is how
+  // overlay.rs checks that the pill is really drawn before it lets standby listen.
+  const standbyRow = (
+    <div className="sbase" data-standby>
+      <div className="sbase-l">
+        <span className="sdot" style={{ background: "var(--s-accent)" }} />
+      </div>
+      <span className="swork-label">{t("overlay.standby")}</span>
+    </div>
+  );
+
   const noticeRow = (
     <div className="sbase snotice">
       <NoticeBadgeIcon className="nglyph" />
@@ -449,9 +461,11 @@ const RecordingOverlay: React.FC = () => {
       >
         {shownNotice
           ? noticeRow
-          : working
-            ? workingRow(workLabel, true)
-            : listeningRow(false, true)}
+          : state === "standby"
+            ? standbyRow
+            : working
+              ? workingRow(workLabel, true)
+              : listeningRow(false, true)}
       </div>
     </div>
   );

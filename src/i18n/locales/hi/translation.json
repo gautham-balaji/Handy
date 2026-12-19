@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Secure Input ने शॉर्टकट ब्लॉक किए हैं",
     "language": "भाषा",
     "autoLanguage": "ऑटो",
-    "otherLanguages": "अन्य भाषाएँ"
+    "otherLanguages": "अन्य भाषाएँ",
+    "standby": "स्टैंडबाय",
+    "standbyListening": "स्टैंडबाय: \"Hey Jarvis\" के लिए सुन रहा है",
+    "standbyPaused": "स्टैंडबाय रुका हुआ है"
   },
   "sidebar": {
     "general": "सामान्य",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "ट्रांसक्राइब हो रहा है...",
     "processing": "प्रोसेस हो रहा है...",
-    "loadingModel": "मॉडल लोड हो रहा है..."
+    "loadingModel": "मॉडल लोड हो रहा है...",
+    "standby": "स्टैंडबाय"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} शायद 1 शॉर्टकट को ब्लॉक कर रहा है",

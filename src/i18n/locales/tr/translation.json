@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Kısayollar Secure Input tarafından engelleniyor",
     "language": "Dil",
     "autoLanguage": "Otomatik",
-    "otherLanguages": "Diğer Diller"
+    "otherLanguages": "Diğer Diller",
+    "standby": "Bekleme",
+    "standbyListening": "Bekleme: \"Hey Jarvis\" dinleniyor",
+    "standbyPaused": "Bekleme duraklatıldı"
   },
   "sidebar": {
     "general": "Genel",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Transkribe ediliyor...",
     "processing": "İşleniyor...",
-    "loadingModel": "Model yükleniyor..."
+    "loadingModel": "Model yükleniyor...",
+    "standby": "Bekleme"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} 1 kısayolu engelliyor olabilir",

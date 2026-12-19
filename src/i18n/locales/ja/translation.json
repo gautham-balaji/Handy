@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Secure Input でショートカットがブロック中",
     "language": "言語",
     "autoLanguage": "自動",
-    "otherLanguages": "その他の言語"
+    "otherLanguages": "その他の言語",
+    "standby": "スタンバイ",
+    "standbyListening": "スタンバイ: 「Hey Jarvis」を待っています",
+    "standbyPaused": "スタンバイ一時停止中"
   },
   "sidebar": {
     "general": "一般",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "文字起こし中…",
     "processing": "処理中…",
-    "loadingModel": "モデルを読み込み中…"
+    "loadingModel": "モデルを読み込み中…",
+    "standby": "スタンバイ"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} が1個のショートカットをブロックしている可能性があります",

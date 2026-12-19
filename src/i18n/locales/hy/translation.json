@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Secure Input-ն արգելափակում է դյուրանցումները",
     "language": "Լեզու",
     "autoLanguage": "Ավտոմատ",
-    "otherLanguages": "Այլ լեզուներ"
+    "otherLanguages": "Այլ լեզուներ",
+    "standby": "Սպասման ռեժիմ",
+    "standbyListening": "Սպասման ռեժիմ. լսում է «Hey Jarvis»",
+    "standbyPaused": "Սպասման ռեժիմը դադարեցված է"
   },
   "sidebar": {
     "general": "Ընդհանուր",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Տառադարձվում է…",
     "processing": "Մշակվում է…",
-    "loadingModel": "Բեռնվում է մոդելը…"
+    "loadingModel": "Բեռնվում է մոդելը…",
+    "standby": "Սպասման ռեժիմ"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}}-ը կարող է արգելափակել 1 դյուրանցում",

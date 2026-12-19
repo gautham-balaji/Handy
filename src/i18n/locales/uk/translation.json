@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ Комбінації клавіш заблоковано Secure Input",
     "language": "Мова",
     "autoLanguage": "Авто",
-    "otherLanguages": "Інші мови"
+    "otherLanguages": "Інші мови",
+    "standby": "Режим очікування",
+    "standbyListening": "Режим очікування: слухає «Hey Jarvis»",
+    "standbyPaused": "Режим очікування призупинено"
   },
   "sidebar": {
     "general": "Загальні",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Обробка...",
     "processing": "Постобробка...",
-    "loadingModel": "Завантаження моделі..."
+    "loadingModel": "Завантаження моделі...",
+    "standby": "Режим очікування"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} може блокувати 1 комбінацію клавіш",

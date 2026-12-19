@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ ปุ่มลัดถูกบล็อกโดย Secure Input",
     "language": "ภาษา",
     "autoLanguage": "อัตโนมัติ",
-    "otherLanguages": "ภาษาอื่น"
+    "otherLanguages": "ภาษาอื่น",
+    "standby": "สแตนด์บาย",
+    "standbyListening": "สแตนด์บาย: กำลังฟัง \"Hey Jarvis\"",
+    "standbyPaused": "หยุดสแตนด์บายชั่วคราว"
   },
   "sidebar": {
     "general": "ทั่วไป",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "กำลังถอดเสียง...",
     "processing": "กำลังประมวลผล...",
-    "loadingModel": "กำลังโหลดโมเดล..."
+    "loadingModel": "กำลังโหลดโมเดล...",
+    "standby": "สแตนด์บาย"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} อาจกำลังบล็อกปุ่มลัด 1 รายการ",

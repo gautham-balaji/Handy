@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ 快捷键被 Secure Input 阻止",
     "language": "语言",
     "autoLanguage": "自动",
-    "otherLanguages": "其他语言"
+    "otherLanguages": "其他语言",
+    "standby": "待机",
+    "standbyListening": "待机：正在等待“Hey Jarvis”",
+    "standbyPaused": "待机已暂停"
   },
   "sidebar": {
     "general": "通用",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "正在转录...",
     "processing": "处理中...",
-    "loadingModel": "正在加载模型..."
+    "loadingModel": "正在加载模型...",
+    "standby": "待机"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} 可能正在阻止 1 个快捷键",

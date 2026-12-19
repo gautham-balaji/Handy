@@ -10,7 +10,10 @@
     "secureInputWarning": "⚠ A Biztonságos bevitel letiltotta a billentyűparancsokat",
     "language": "Nyelv",
     "autoLanguage": "Automatikus",
-    "otherLanguages": "További nyelvek"
+    "otherLanguages": "További nyelvek",
+    "standby": "Készenlét",
+    "standbyListening": "Készenlét: a „Hey Jarvis” hívásra figyel",
+    "standbyPaused": "Készenlét szüneteltetve"
   },
   "sidebar": {
     "general": "Általános",
@@ -984,7 +987,8 @@
   "overlay": {
     "transcribing": "Átírás...",
     "processing": "Feldolgozás...",
-    "loadingModel": "Modell betöltése..."
+    "loadingModel": "Modell betöltése...",
+    "standby": "Készenlét"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} 1 billentyűparancsot blokkolhat",
