@@ -586,6 +586,11 @@ pub struct AppSettings {
     // so the generated bindings gain only the field.
     #[serde(default)]
     pub jarvis_enabled: bool,
+    // handy-voice, backend-only: listen for "Hey Jarvis" while nobody is
+    // dictating. Nothing reads it yet. The rules file can change the phrases
+    // but never turn this on. A plain comment, like the one above.
+    #[serde(default)]
+    pub standby_enabled: bool,
     /// handy-voice session: silence after speech that ends an utterance, VAD
     /// hangover included.
     #[serde(default = "default_session_silence_ms")]
@@ -1129,6 +1134,7 @@ pub fn get_default_settings() -> AppSettings {
         voice_rules_enabled: false,
         session_mode_enabled: false,
         jarvis_enabled: false,
+        standby_enabled: false,
         session_silence_ms: default_session_silence_ms(),
         session_min_speech_ms: default_session_min_speech_ms(),
         session_max_utterance_s: default_session_max_utterance_s(),
@@ -1645,6 +1651,27 @@ mod tests {
         assert_eq!(written["jarvis_enabled"], serde_json::json!(true));
         let back: AppSettings = serde_json::from_value(written).unwrap();
         assert!(back.jarvis_enabled);
+    }
+
+    #[test]
+    fn standby_is_off_by_default_and_stored_flag_is_read() {
+        assert!(!get_default_settings().standby_enabled);
+        // A store from before standby has no such key, whatever else is on.
+        let old: AppSettings = serde_json::from_value(serde_json::json!({
+            "session_mode_enabled": true,
+            "jarvis_enabled": true,
+        }))
+        .unwrap();
+        assert!(!old.standby_enabled);
+        let on: AppSettings =
+            serde_json::from_value(serde_json::json!({ "standby_enabled": true })).unwrap();
+        assert!(on.standby_enabled);
+        assert!(!on.jarvis_enabled, "a separate switch");
+        // Round trip: the flag is written and read back.
+        let written = serde_json::to_value(&on).unwrap();
+        assert_eq!(written["standby_enabled"], serde_json::json!(true));
+        let back: AppSettings = serde_json::from_value(written).unwrap();
+        assert!(back.standby_enabled);
     }
 
     fn assert_session_defaults(settings: &AppSettings) {

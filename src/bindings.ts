@@ -1188,6 +1188,7 @@ voice_rules_enabled?: boolean;
  */
 session_mode_enabled?: boolean; 
 jarvis_enabled?: boolean; 
+standby_enabled?: boolean; 
 /**
  * handy-voice session: silence after speech that ends an utterance, VAD
  * hangover included.
