@@ -215,12 +215,17 @@ utterance. The cap is configurable for users who add longer phrases.
 A segment is a **candidate**, and only then transcribed, when all of these hold:
 
 1. **It was cut by `Cut::Pause`** (`segmenter.rs:53-64`), not `MaxLength` or `HardCut`. Those mean it ran past the
-   cap; it is dropped untranscribed. `Segment` does not carry the cut kind today (`sink.rs:85-98`), so add
-   `cut: Cut`.
-2. **It began after real silence:** the previous segment was also cut by `Pause`, or it is the first segment since
-   standby started.
-   - A segment that follows a `MaxLength`/`HardCut` cut is the rest of a long utterance, not the start of a new one.
-   - The wake phrase must start the utterance (Jarvis note decision 8), so such a segment is dropped too.
+   cap; it is dropped untranscribed. `Segment` carries the cut as `cut: Option<Cut>` (12.4).
+2. **It does not continue a long utterance.** A segment that follows a `MaxLength`/`HardCut` cut is dropped only if it
+   begins within `standby_silence_ms` (800 ms) of the previous segment's `speech_end`.
+   - Then it is the rest of the long utterance. The wake phrase must start the utterance (Jarvis note decision 8), so
+     it is dropped too.
+   - If it begins later, it **is** a candidate: the owner talked, then was quiet, then said "Hey Jarvis".
+   - The first segment since standby started, and one that follows a `Pause` cut, continue nothing.
+   - The gate takes the answer as a boolean, `continues_long_speech`. The worker (Batch 2) computes it from the gap
+     between the previous `speech_end` and this `speech_start`.
+   - `speech_end` includes the detector's 450 ms hangover, so the pause the owner must leave after long speech is about
+     1.2 s.
 3. **It is fresh:** it is picked up within `STANDBY_STALE_MS` = 2000 ms of its `speech_end` (`sink.rs:95-97`). A
    command must run when it was said, not 10 s later behind a queue.
 4. **The rate limit allows it** (4.3).
@@ -638,14 +643,16 @@ pub(crate) trait WakeGate: Send {
     }
     /// A segment the sink cut. Decides what happens to it.
     fn gate(&mut self, segment: &SegmentInfo, now: Instant) -> Gate;
-    /// Standby (re)started or was taken over: forget all state.
+    /// Standby (re)started or was taken over: forget the audio heard so far.
+    /// The rate limit and its backoff stay (12.4).
     fn reset(&mut self);
 }
 
 pub(crate) struct SegmentInfo {
     pub cut: Cut,
     pub samples: usize,
-    pub after_long: bool,
+    /// The rest of an utterance that ran past the length cap (2.3).
+    pub continues_long_speech: bool,
     pub speech_start: Option<Instant>,
     pub speech_end: Option<Instant>,
 }
@@ -887,7 +894,7 @@ The tray check item stays the quick runtime pause.
   - takeover from Standby and resume at `Idle`.
 - **Gate (`AsrGate`):**
   - `MaxLength`/`HardCut` are skipped;
-  - the segment after a long one is skipped;
+  - a segment that begins within 800 ms of a long one is skipped; one that begins later is a candidate;
   - over the cap is skipped;
   - stale (2.1 s) is skipped;
   - the bucket and backoff doubling and reset;
@@ -982,13 +989,15 @@ pass, or after the owner decides how to tune.
 
 1. **`feat(engine): parse standby phrases and the standby rules-file keys`**
    - Files: `voice/rules-engine/src/jarvis.rs` (or a new `standby.rs` module), `src/lib.rs` (`Config` fields and
-     defaults), `tests/standby.rs`, `voice/docs/RULES-FILE.md`.
+     defaults), `tests/standby.rs`, `tests/rules.rs` (its check of the examples in the doc, which gained one),
+     `voice/docs/RULES-FILE.md`.
    - Tests: 10.1. Engine total = 107 + new.
    - Stop if: an existing engine test's output changes.
 2. **`feat: segments carry their cut, and a quiet sink mode`**
-   - Files: `audio_toolkit/audio/sink.rs`, `audio_toolkit/audio/sink/tests.rs`.
+   - Files: `audio_toolkit/audio/sink.rs`, `audio_toolkit/audio/sink/tests.rs`, `session.rs` (one line: `cut: None`
+     for the words left over at stop).
    - Changes: `Segment.cut`; a `quiet` flag that skips the visualizer, levels, `on_audio` and the per-segment
-     debug lines; `with_seed(samples)`.
+     debug lines; `with_seed(samples, onset)`.
    - Tests: new sink tests. Existing sink tests only gain the new field in literals; their results are unchanged.
 3. **`feat: standby controller, gate and supervisor decisions`**
    - Files: new `src-tauri/src/standby.rs` (pure parts only: `StandbyController`, `AsrGate`, `WakeGate` trait,
@@ -1158,3 +1167,34 @@ Also decided: every sound lasts at least about 200 ms or is a short chirp (1.5),
 19. A trained openWakeWord model's license is unclear because of its training data. Ask before shipping one.
 20. Rustpotter builds on Windows MSVC, and the license of sherpa-onnx's KWS models is per model card.
 21. Silero does not take the arm, standby or error tones from the laptop speakers for speech (1.5).
+
+### 12.4 Batch 1 deviations (decided 2026-12-19)
+
+Where Batch 1 differs from this note, or had to fill a gap in it, the code as built is the decision.
+
+**Types and interfaces:**
+
+- **`Segment.cut` is `Option<Cut>`:** nothing cut the words left over when a recording stops. `session.rs` builds that
+  one segment, so it got one line (`cut: None`).
+- **`with_seed` also takes the window** in which the seed speech began. The session's focus guard needs it (section 5).
+- **The gate's reset keeps the rate limit and the backoff.** Otherwise every dictation would clear them.
+- **`blips` in the stats line stays 0** until the sink reports the blips it drops and the worker counts them (Batch 2).
+
+**Number ranges in the rules file.** A value outside its range is an error, as for the other keys:
+
+| Key                                  | Range        |
+| ------------------------------------ | ------------ |
+| `standby_silence_ms`                 | 500 - 5000   |
+| `standby_min_speech_ms`              | 0 - 1000     |
+| `standby_max_utterance_ms`           | 1000 - 15000 |
+| `standby_max_transcriptions_per_min` | 1 - 60       |
+| `standby_backoff_s`                  | 1 - 600      |
+| `standby_max_hours`                  | 0 - 168      |
+| `standby_session_idle_timeout_s`     | 0 - 86400    |
+
+**Behaviour:**
+
+- Pausing from the tray plays the standby-off tone, as pausing by voice does. Turning standby off is silent.
+- A dead microphone plays its tone once, not on every retry.
+- The `standby_max_hours` clock restarts when the user resumes.
+- "Jarvis scroll down. Stop listening." in standby is `Unmatched`: there is no session to end.
