@@ -1,20 +1,25 @@
 <#
 .SYNOPSIS
-  Turns the handy-voice rules, hands-free session mode, or Jarvis voice
-  commands on or off in Handy's settings file.
+  Turns the handy-voice rules, hands-free session mode, Jarvis voice commands
+  or hands-free standby on or off in Handy's settings file.
 
 .DESCRIPTION
   Sets settings.voice_rules_enabled (or, with -Session,
-  settings.session_mode_enabled; with -Jarvis, settings.jarvis_enabled) in
+  settings.session_mode_enabled; with -Jarvis, settings.jarvis_enabled; with
+  -Standby, settings.standby_enabled) in
   %APPDATA%\com.pais.handy\settings_store.json.
   Handy must not be running (it would overwrite the file). Makes a timestamped
   backup first, keeps every other key, and writes UTF-8 without a BOM.
-  Stock Handy never writes either key. If it is missing, -On adds it (Handy
+  Stock Handy never writes these keys. If one is missing, -On adds it (Handy
   reads a missing key as false) and -Off changes nothing.
   Session mode only starts with Toggle activation; -Session -On warns (and
   changes nothing else) when activation is set to something else.
   Jarvis commands send real keystrokes and mouse-wheel events; -Jarvis -On
   prints a reminder to follow the manual test plan first.
+  Standby keeps the microphone open while Handy is idle and waits for "Hey
+  Jarvis"; -Standby -On says what that means. "Hey Jarvis" starts a session
+  with Jarvis commands on or off; commands such as "Jarvis, scroll down" also
+  need -Jarvis -On, a separate run of this script.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -On
@@ -28,6 +33,10 @@
   powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Jarvis -On
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Jarvis -Off
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Standby -On
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Standby -Off
 #>
 [CmdletBinding()]
 param(
@@ -43,6 +52,10 @@ param(
     # Flip jarvis_enabled (Jarvis voice commands) instead of voice_rules_enabled.
     [switch]$Jarvis,
 
+    # Flip standby_enabled (listening for "Hey Jarvis") instead of
+    # voice_rules_enabled.
+    [switch]$Standby,
+
     # Settings file to edit. Defaults to Handy's; override only for testing.
     [string]$SettingsPath = (Join-Path $env:APPDATA 'com.pais.handy\settings_store.json')
 )
@@ -50,8 +63,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-if ($Session -and $Jarvis) {
-    throw "Use -Session or -Jarvis, not both. Nothing changed."
+if (([int][bool]$Session + [int][bool]$Jarvis + [int][bool]$Standby) -gt 1) {
+    throw "Use only one of -Session, -Jarvis and -Standby at a time. Nothing changed."
 }
 
 $want = [bool]$On
@@ -59,6 +72,8 @@ $key = if ($Session) {
     'session_mode_enabled'
 } elseif ($Jarvis) {
     'jarvis_enabled'
+} elseif ($Standby) {
+    'standby_enabled'
 } else {
     'voice_rules_enabled'
 }
@@ -105,6 +120,16 @@ if ($Session -and $want) {
 
 if ($Jarvis -and $want) {
     Write-Warning "Jarvis commands send real keystrokes and mouse-wheel events. Test them as docs\JARVIS-TEST-PLAN.md says (a new Notepad window and a blank browser tab only). To turn them off, quit Handy and run this script with -Jarvis -Off."
+}
+
+if ($Standby -and $want) {
+    Write-Warning "Standby keeps the microphone open while Handy is idle, and Windows shows its microphone icon for as long as it does. Speech that is not a wake phrase or a command is transcribed on this computer and discarded."
+    Write-Warning "Read the standby test plan first (section 10.3 of voice\docs\design\standby-wake.md), and use only a new Notepad window and a blank browser tab."
+    $jarvisOn = ($settings.PSObject.Properties.Name -contains 'jarvis_enabled') -and ($settings.jarvis_enabled -eq $true)
+    if (-not $jarvisOn) {
+        Write-Warning "Jarvis commands are off, so in standby only 'Hey Jarvis' (start a session) and 'Jarvis, stop listening' (pause) work. For commands such as 'Jarvis, scroll down', also run this script with -Jarvis -On."
+    }
+    Write-Warning "To pause standby, say 'Jarvis, stop listening' or click Standby in the tray menu. To turn it off, quit Handy and run this script with -Standby -Off."
 }
 
 $hasKey = $settings.PSObject.Properties.Name -contains $key
