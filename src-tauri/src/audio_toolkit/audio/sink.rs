@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
@@ -76,6 +77,9 @@ pub struct CapturedAudio {
     /// Every sample received (pre-VAD) was exactly zero, e.g. a muted mic.
     /// False when no audio arrived at all.
     pub input_silent: bool,
+    /// handy-voice: what the [`OnsetProbe`] answered when the speech in
+    /// `samples` began. Always `None` without segmenting.
+    pub onset: Option<u64>,
     /// The detector the recording borrowed, for the next one.
     pub vad: CaptureVad,
 }
@@ -136,6 +140,8 @@ pub struct CaptureSink {
     segmenting: Option<Segmenting>,
     /// Standby only: see [`CaptureSink::quiet`].
     quiet: bool,
+    /// Standby only: see [`CaptureSink::count_blips`].
+    blips: Option<Arc<AtomicU64>>,
 }
 
 /// Spectrum window at 16 kHz: 32 ms, near the overlay's ~30 Hz refresh.
@@ -174,6 +180,7 @@ impl CaptureSink {
             heard_sound: false,
             segmenting: None,
             quiet: false,
+            blips: None,
         }
     }
 
@@ -214,6 +221,13 @@ impl CaptureSink {
     /// line that would record when someone was talking.
     pub fn quiet(mut self) -> Self {
         self.quiet = true;
+        self
+    }
+
+    /// handy-voice standby: adds 1 to `counter` for every utterance dropped as
+    /// too short, which a quiet sink does not log.
+    pub fn count_blips(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.blips = Some(counter);
         self
     }
 
@@ -263,6 +277,7 @@ impl CaptureSink {
             samples: self.samples,
             // `ready` is spent on the first chunk, so `None` means audio came.
             input_silent: self.ready.is_none() && !self.heard_sound,
+            onset: self.segmenting.and_then(|seg| seg.onset),
             vad: self.vad,
         }
     }
@@ -298,6 +313,9 @@ impl CaptureSink {
         let speech_start = seg.speech_start.take();
         let speech_end = seg.last_speech.take();
         if !cut.keeps_audio() {
+            if let Some(blips) = &self.blips {
+                blips.fetch_add(1, Ordering::Relaxed);
+            }
             if !self.quiet {
                 log::debug!("Session: dropped a {}-sample blip", samples.len());
             }

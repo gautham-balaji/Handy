@@ -4,6 +4,7 @@ use super::{
 use crate::audio_toolkit::segmenter::{Cut, SegmenterConfig};
 use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
 use handy_recorder::{AudioChunk, Sink};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -527,6 +528,38 @@ fn a_quiet_sink_still_reports_readiness_and_silence() {
     feed(&mut h, 0.0, 2);
     assert!(h.ready.try_recv().is_ok());
     assert!(h.sink.finish().input_silent);
+}
+
+#[test]
+fn dropped_blips_are_counted_and_nothing_else_is() {
+    let (mut h, rx) = session(5);
+    let blips = Arc::new(AtomicU64::new(0));
+    h.sink = h.sink.quiet().count_blips(Arc::clone(&blips));
+    for frames in [1, 40, 1, 2] {
+        feed(&mut h, 1.0, frames);
+        feed(&mut h, 0.0, 10);
+    }
+    feed(&mut h, 1.0, 1); // still open at stop
+    assert_eq!(rx.try_iter().count(), 1);
+    h.sink.finish();
+    assert_eq!(blips.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn words_left_at_stop_carry_the_probe_answer() {
+    let (mut h, _rx, _) = seeded(&[]);
+    feed(&mut h, 1.0, 40);
+    feed(&mut h, 0.0, 10);
+    feed(&mut h, 2.0, 1);
+    let left = h.sink.finish();
+    assert_eq!((left.samples, left.onset), (vec![2.0; FRAME], Some(7)));
+
+    // Nothing left, so no window either.
+    let (mut h, _rx, _) = seeded(&[]);
+    feed(&mut h, 1.0, 40);
+    feed(&mut h, 0.0, 10);
+    let left = h.sink.finish();
+    assert_eq!((left.samples, left.onset), (Vec::new(), None));
 }
 
 /// A session sink with a 5 ms minimum of voice, whose probe answers 7.

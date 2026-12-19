@@ -358,13 +358,111 @@ pub struct SessionCapture {
     pub probe: Option<OnsetProbe>,
 }
 
+/// handy-voice: what standby listens with. Its sink cuts speech into
+/// utterances, like a session's, and gives out nothing else.
+pub struct StandbyCapture {
+    pub config: SegmenterConfig,
+    pub segments: mpsc::Sender<Segment>,
+    pub probe: Option<OnsetProbe>,
+    /// Counts the utterances dropped as too short.
+    pub blips: Arc<AtomicU64>,
+}
+
+/// What a stopped capture had heard and not yet handed over.
+#[derive(Debug, Default, PartialEq)]
+struct Heard {
+    samples: Vec<f32>,
+    /// The [`OnsetProbe`]'s answer from when that speech began.
+    onset: Option<u64>,
+}
+
+/// Turns `sink` into a session's. `seed` is speech standby had already heard
+/// when the session took over: the session's first words.
+fn session_sink(sink: CaptureSink, session: &SessionCapture, seed: Option<&Heard>) -> CaptureSink {
+    let sink = sink.with_segments(
+        session.config,
+        session.segments.clone(),
+        session.probe.clone(),
+    );
+    match seed {
+        Some(seed) => sink.with_seed(&seed.samples, seed.onset),
+        None => sink,
+    }
+}
+
+fn standby_sink(sink: CaptureSink, standby: &StandbyCapture) -> CaptureSink {
+    sink.with_segments(
+        standby.config,
+        standby.segments.clone(),
+        standby.probe.clone(),
+    )
+    .quiet()
+    .count_blips(Arc::clone(&standby.blips))
+}
+
 /* ──────────────────────────────────────────────────────────────── */
 
 #[derive(Clone, Debug)]
 pub enum RecordingState {
     Idle,
-    Recording { binding_id: String },
+    Recording {
+        binding_id: String,
+    },
     Stopping,
+    /// handy-voice: nobody is dictating, and standby listens for a wake
+    /// phrase. Not a recording to anyone who asks.
+    Standby,
+}
+
+/// What a recording that wants to start finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartCheck {
+    Free,
+    /// Standby has the microphone and gives it up.
+    TakeOver,
+    Refused,
+}
+
+impl RecordingState {
+    /// Whether this counts as recording: what `is_recording()` answers.
+    fn is_recording(&self) -> bool {
+        match self {
+            Self::Recording { .. } | Self::Stopping => true,
+            Self::Idle | Self::Standby => false,
+        }
+    }
+
+    fn check_start(&self) -> StartCheck {
+        match self {
+            Self::Idle => StartCheck::Free,
+            Self::Standby => StartCheck::TakeOver,
+            Self::Recording { .. } | Self::Stopping => StartCheck::Refused,
+        }
+    }
+}
+
+/// What becomes of the open stream when a recording ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamAfterRecording {
+    KeepOpen,
+    /// Unless something uses it within [`STREAM_IDLE_TIMEOUT`].
+    CloseLater,
+    CloseNow,
+}
+
+impl StreamAfterRecording {
+    /// Standby wants the microphone back as soon as the words are delivered,
+    /// so the stream waits for it. Only for a while: an open microphone that
+    /// nothing listens to must not stay open.
+    fn decide(always_on: bool, lazy_close: bool, standby: bool) -> Self {
+        if always_on {
+            Self::KeepOpen
+        } else if lazy_close || standby {
+            Self::CloseLater
+        } else {
+            Self::CloseNow
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -637,6 +735,9 @@ pub struct AudioRecordingManager {
     cached_device: Arc<Mutex<Option<(String, String)>>>,
     /// The last recording was all-zero samples, not just audio without speech.
     last_input_silent: Arc<AtomicBool>,
+    /// handy-voice: standby is on and not paused, also while a recording has
+    /// taken the microphone from it.
+    standby_active: Arc<AtomicBool>,
 }
 
 impl AudioRecordingManager {
@@ -679,6 +780,7 @@ impl AudioRecordingManager {
             capture_generation: Arc::new(AtomicU64::new(0)),
             cached_device: Arc::new(Mutex::new(None)),
             last_input_silent: Arc::new(AtomicBool::new(false)),
+            standby_active: Arc::new(AtomicBool::new(false)),
         };
 
         // Always-on?  Open immediately.
@@ -1080,7 +1182,7 @@ impl AudioRecordingManager {
 
     /// Stops the recording on `microphone`, returning its audio and taking
     /// back the detector it borrowed.
-    fn collect_recording(&self, microphone: &OpenMicrophone) -> Vec<f32> {
+    fn collect_recording(&self, microphone: &OpenMicrophone) -> Heard {
         match microphone.recorder.stop() {
             Ok(stopped) => {
                 match &stopped.end_reason {
@@ -1103,7 +1205,10 @@ impl AudioRecordingManager {
                 self.return_vad(captured.vad);
                 self.last_input_silent
                     .store(captured.input_silent, Ordering::Release);
-                captured.samples
+                Heard {
+                    samples: captured.samples,
+                    onset: captured.onset,
+                }
             }
             Err(e) => {
                 // The recording and its detector are lost with the sink.
@@ -1113,7 +1218,7 @@ impl AudioRecordingManager {
                     microphone.failed.store(true, Ordering::Release);
                 }
                 *self.vad.lock().unwrap() = VadSlot::Unloaded;
-                Vec::new()
+                Heard::default()
             }
         }
     }
@@ -1149,13 +1254,8 @@ impl AudioRecordingManager {
     /// its active-set membership decided here, once.
     fn set_state(&self, guard: &mut RecordingState, new_state: RecordingState) {
         *guard = new_state;
-        self.recording_active.store(
-            matches!(
-                *guard,
-                RecordingState::Recording { .. } | RecordingState::Stopping
-            ),
-            Ordering::SeqCst,
-        );
+        self.recording_active
+            .store(guard.is_recording(), Ordering::SeqCst);
     }
 
     pub fn try_start_recording(
@@ -1163,7 +1263,7 @@ impl AudioRecordingManager {
         binding_id: &str,
         vad_policy: VadPolicy,
     ) -> Result<RecordingReadiness, anyhow::Error> {
-        self.start_recording(binding_id, vad_policy, None)
+        self.start_recording(binding_id, vad_policy, None, false)
     }
 
     /// handy-voice: like [`Self::try_start_recording`], but the recording runs
@@ -1174,17 +1274,35 @@ impl AudioRecordingManager {
         vad_policy: VadPolicy,
         session: SessionCapture,
     ) -> Result<RecordingReadiness, anyhow::Error> {
-        self.start_recording(binding_id, vad_policy, Some(session))
+        self.start_recording(binding_id, vad_policy, Some(session), false)
     }
 
+    /// handy-voice: like [`Self::try_start_session_recording`], for a session
+    /// started by voice from standby. What was said since the wake phrase,
+    /// while the session was starting, becomes its first words.
+    #[allow(dead_code)] // wired in batch 2b
+    pub fn try_start_voice_session_recording(
+        &self,
+        binding_id: &str,
+        vad_policy: VadPolicy,
+        session: SessionCapture,
+    ) -> Result<RecordingReadiness, anyhow::Error> {
+        self.start_recording(binding_id, vad_policy, Some(session), true)
+    }
+
+    /// `keep_heard`: a session that takes over from standby begins with the
+    /// words standby has not handed over. Any other recording drops them, as
+    /// nothing said before the hotkey is ever recorded.
     fn start_recording(
         &self,
         binding_id: &str,
         vad_policy: VadPolicy,
         session: Option<SessionCapture>,
+        keep_heard: bool,
     ) -> Result<RecordingReadiness, anyhow::Error> {
         let mut state = self.state.lock().unwrap();
-        if !matches!(*state, RecordingState::Idle) {
+        let start = state.check_start();
+        if start == StartCheck::Refused {
             return Err(anyhow::anyhow!("Already recording"));
         }
 
@@ -1192,6 +1310,47 @@ impl AudioRecordingManager {
         // closes are never scheduled).
         self.close_generation.fetch_add(1, Ordering::SeqCst);
 
+        let took_over = start == StartCheck::TakeOver;
+        let seed = took_over
+            .then(|| self.end_standby_capture(&mut state))
+            .filter(|_| keep_heard);
+
+        let started = self.start_capture(vad_policy, |sink| match &session {
+            Some(session) => session_sink(sink, session, seed.as_ref()),
+            None => sink,
+        });
+        let receiver = match started {
+            Ok(receiver) => receiver,
+            Err(e) => {
+                if took_over {
+                    // Standby's stream is open and nothing listens to it.
+                    self.release_stream();
+                }
+                return Err(e);
+            }
+        };
+        let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.set_state(
+            &mut state,
+            RecordingState::Recording {
+                binding_id: binding_id.to_string(),
+            },
+        );
+        debug!("Recording requested for binding {binding_id}");
+        Ok(RecordingReadiness {
+            receiver,
+            generation,
+        })
+    }
+
+    /// Opens the microphone if needed and starts a capture on it, with a sink
+    /// that `prepare` finishes setting up. The receiver hears of its first
+    /// audio. The caller holds the `state` lock and records the new state.
+    fn start_capture(
+        &self,
+        vad_policy: VadPolicy,
+        prepare: impl Fn(CaptureSink) -> CaptureSink,
+    ) -> Result<mpsc::Receiver<()>, anyhow::Error> {
         // A recorder can fail just before this start, ahead of its failure
         // handler; the start then reports it. Reopen and try once more.
         let mut reopened = false;
@@ -1213,14 +1372,7 @@ impl AudioRecordingManager {
                 Arc::clone(&self.on_audio),
                 ready_tx,
             );
-            let sink = match &session {
-                Some(session) => sink.with_segments(
-                    session.config,
-                    session.segments.clone(),
-                    session.probe.clone(),
-                ),
-                None => sink,
-            };
+            let sink = prepare(sink);
 
             let recorder = self.recorder.lock().unwrap();
             let Some(microphone) = recorder.as_ref() else {
@@ -1229,19 +1381,8 @@ impl AudioRecordingManager {
             };
             match microphone.recorder.start(sink) {
                 Ok(()) => {
-                    let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
                     *self.is_recording.lock().unwrap() = true;
-                    self.set_state(
-                        &mut state,
-                        RecordingState::Recording {
-                            binding_id: binding_id.to_string(),
-                        },
-                    );
-                    debug!("Recording requested for binding {binding_id}");
-                    return Ok(RecordingReadiness {
-                        receiver,
-                        generation,
-                    });
+                    return Ok(receiver);
                 }
                 Err(StartError { error, sink }) => {
                     self.return_vad(sink.into_vad());
@@ -1255,6 +1396,90 @@ impl AudioRecordingManager {
             }
         }
     }
+
+    /// Closes the stream a recording leaves behind, now or later, unless
+    /// something still wants it open.
+    fn release_stream(&self) {
+        let always_on = matches!(*self.mode.lock().unwrap(), MicrophoneMode::AlwaysOn);
+        let lazy_close = !always_on && get_settings(&self.app_handle).lazy_stream_close;
+        let standby = self.standby_active.load(Ordering::Acquire);
+        match StreamAfterRecording::decide(always_on, lazy_close, standby) {
+            StreamAfterRecording::KeepOpen => {}
+            StreamAfterRecording::CloseLater => self.schedule_lazy_close(),
+            StreamAfterRecording::CloseNow => self.stop_microphone_stream(),
+        }
+    }
+
+    /* ---------- handy-voice standby ----------------------------------------- */
+
+    /// Starts listening for standby. Fails while anything records. A recording
+    /// that starts later takes the microphone over by itself; call this again
+    /// once its words are delivered.
+    ///
+    /// Never mutes the system, and [`Self::is_recording`] stays false.
+    #[allow(dead_code)] // wired in batch 2b
+    pub fn start_standby(&self, capture: StandbyCapture) -> Result<(), anyhow::Error> {
+        let mut state = self.state.lock().unwrap();
+        if state.check_start() != StartCheck::Free {
+            return Err(anyhow::anyhow!("The microphone is already in use"));
+        }
+        // Keep the stream a recording just left, if it is still open.
+        self.close_generation.fetch_add(1, Ordering::SeqCst);
+        // Offline VAD: its short hangover is what the segmenter's silence
+        // counts on.
+        match self.start_capture(VadPolicy::Offline, |sink| standby_sink(sink, &capture)) {
+            Ok(_) => {
+                self.set_state(&mut state, RecordingState::Standby);
+                self.standby_active.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => {
+                self.standby_active.store(false, Ordering::Release);
+                self.close_stream_unless_always_on();
+                Err(e)
+            }
+        }
+    }
+
+    /// Standby is paused or turned off: stops listening and closes the
+    /// microphone, unless the user keeps it always on. During a recording,
+    /// the recording closes it when it ends. Harmless when standby is not
+    /// active. Not for a takeover, after which standby comes back.
+    #[allow(dead_code)] // wired in batch 2b
+    pub fn stop_standby(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !self.standby_active.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if matches!(*state, RecordingState::Standby) {
+            self.end_standby_capture(&mut state);
+        }
+        if matches!(*state, RecordingState::Idle) {
+            self.close_generation.fetch_add(1, Ordering::SeqCst);
+            self.close_stream_unless_always_on();
+        }
+    }
+
+    /// Stops the capture standby runs and returns what it had heard since its
+    /// last segment. The caller holds the `state` lock.
+    fn end_standby_capture(&self, state: &mut RecordingState) -> Heard {
+        // False when the stream was closed under it, which took the capture.
+        let capturing = std::mem::replace(&mut *self.is_recording.lock().unwrap(), false);
+        let heard = match self.recorder.lock().unwrap().as_ref() {
+            Some(microphone) if capturing => self.collect_recording(microphone),
+            _ => Heard::default(),
+        };
+        self.set_state(state, RecordingState::Idle);
+        heard
+    }
+
+    fn close_stream_unless_always_on(&self) {
+        if matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand) {
+            self.stop_microphone_stream();
+        }
+    }
+
+    /* ---------- settings ---------------------------------------------------- */
 
     /// Replace the VAD implementation while idle. If the microphone stream is
     /// currently warm (always-on or lazy-close mode), reopen it with the new
@@ -1427,7 +1652,7 @@ impl AudioRecordingManager {
                 }
 
                 let samples = match self.recorder.lock().unwrap().as_ref() {
-                    Some(microphone) => self.collect_recording(microphone),
+                    Some(microphone) => self.collect_recording(microphone).samples,
                     None => {
                         error!("Recorder not available");
                         self.last_input_silent.store(false, Ordering::Release);
@@ -1439,13 +1664,7 @@ impl AudioRecordingManager {
                 self.set_state(&mut self.state.lock().unwrap(), RecordingState::Idle);
 
                 // In on-demand mode, close the mic (lazily if the setting is enabled)
-                if matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand) {
-                    if get_settings(&self.app_handle).lazy_stream_close {
-                        self.schedule_lazy_close();
-                    } else {
-                        self.stop_microphone_stream();
-                    }
-                }
+                self.release_stream();
 
                 if self.was_cancelled_since(cancel_generation) {
                     debug!("Recording stop cancelled; discarding captured samples");
@@ -1485,18 +1704,13 @@ impl AudioRecordingManager {
                 *self.is_recording.lock().unwrap() = false;
 
                 // In on-demand mode, close the mic (lazily if the setting is enabled)
-                if matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand) {
-                    if get_settings(&self.app_handle).lazy_stream_close {
-                        self.schedule_lazy_close();
-                    } else {
-                        self.stop_microphone_stream();
-                    }
-                }
+                self.release_stream();
             }
             RecordingState::Stopping => {
                 debug!("Cancellation requested while recording is stopping");
             }
-            RecordingState::Idle => {}
+            // There is nothing to cancel: nobody is dictating.
+            RecordingState::Idle | RecordingState::Standby => {}
         }
     }
 }
@@ -1504,6 +1718,8 @@ impl AudioRecordingManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio_toolkit::vad::VadFrame;
+    use handy_recorder::{AudioChunk, Sink};
 
     // Read only, so running the tests never mutes anything.
     #[cfg(target_os = "macos")]
@@ -1573,5 +1789,160 @@ mod tests {
     fn microphone_config_takes_the_headset_only_in_airpods_mode() {
         assert!(!microphone_config(None, None, false, 480).take_headset);
         assert!(microphone_config(None, None, true, 480).take_headset);
+    }
+
+    // handy-voice standby. No test opens a microphone: the sinks get made-up
+    // audio from a fake detector.
+
+    fn every_state() -> [RecordingState; 4] {
+        [
+            RecordingState::Idle,
+            RecordingState::Recording {
+                binding_id: "transcribe".to_string(),
+            },
+            RecordingState::Stopping,
+            RecordingState::Standby,
+        ]
+    }
+
+    #[test]
+    fn standby_is_not_a_recording() {
+        let recording = every_state().map(|state| state.is_recording());
+        assert_eq!(recording, [false, true, true, false]);
+    }
+
+    #[test]
+    fn a_recording_starts_from_idle_and_takes_over_from_standby() {
+        let found = every_state().map(|state| state.check_start());
+        assert_eq!(
+            found,
+            [
+                StartCheck::Free,
+                StartCheck::Refused,
+                StartCheck::Refused,
+                StartCheck::TakeOver,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_stream_waits_for_standby_and_is_otherwise_closed_as_before() {
+        use StreamAfterRecording::{CloseLater, CloseNow, KeepOpen};
+        for (always_on, lazy_close, without, with_standby) in [
+            (true, false, KeepOpen, KeepOpen),
+            (true, true, KeepOpen, KeepOpen),
+            (false, true, CloseLater, CloseLater),
+            (false, false, CloseNow, CloseLater),
+        ] {
+            let after = |standby| StreamAfterRecording::decide(always_on, lazy_close, standby);
+            assert_eq!((after(false), after(true)), (without, with_standby));
+        }
+    }
+
+    /// Speech is every frame whose first sample is not zero.
+    struct FakeVad;
+
+    const FRAME: usize = 4;
+
+    impl VoiceActivityDetector for FakeVad {
+        fn push_frame<'a>(&'a mut self, frame: &'a [f32]) -> anyhow::Result<VadFrame<'a>> {
+            Ok(if frame[0] != 0.0 {
+                VadFrame::Speech(frame)
+            } else {
+                VadFrame::Noise
+            })
+        }
+
+        fn frame_samples(&self) -> usize {
+            FRAME
+        }
+    }
+
+    fn plain_sink(vad: CaptureVad) -> CaptureSink {
+        CaptureSink::new(
+            vad,
+            VadPolicy::Offline,
+            Arc::new(|_| {}),
+            Arc::new(|_: &[f32]| {}),
+            mpsc::channel().0,
+        )
+    }
+
+    fn feed(sink: &mut CaptureSink, value: f32, frames: usize) {
+        for _ in 0..frames {
+            sink.process_chunk(AudioChunk {
+                samples: &[value; FRAME],
+                sample_rate: 16_000,
+                channels: 1,
+                valid_frames: FRAME,
+            });
+        }
+    }
+
+    /// 5 ms of voice is an utterance, and 5 ms of silence (10 frames after
+    /// the detector's hangover) ends it.
+    const TIMING: SegmenterConfig = SegmenterConfig {
+        silence_ms: 5,
+        min_speech_ms: 5,
+        max_utterance_ms: 45_000,
+    };
+
+    fn window(id: u64) -> Option<OnsetProbe> {
+        Some(Arc::new(move || Some(id)))
+    }
+
+    /// A wake phrase, a cough, and then words that begin while standby still
+    /// has the microphone and end after a session took it over.
+    fn take_over(keep_heard: bool) -> Vec<(Vec<f32>, Option<u64>)> {
+        let (segments, standby_segments) = mpsc::channel();
+        let standby = StandbyCapture {
+            config: TIMING,
+            segments,
+            probe: window(1),
+            blips: Arc::new(AtomicU64::new(0)),
+        };
+        let vad = CaptureVad::new(Box::new(FakeVad), 10, 20);
+        let mut sink = standby_sink(plain_sink(vad), &standby);
+        feed(&mut sink, 1.0, 40);
+        feed(&mut sink, 0.0, 10);
+        feed(&mut sink, 2.0, 1);
+        feed(&mut sink, 0.0, 10);
+        feed(&mut sink, 3.0, 15);
+        let captured = sink.finish();
+        let heard = Heard {
+            samples: captured.samples,
+            onset: captured.onset,
+        };
+        let wakes: Vec<_> = standby_segments.try_iter().map(|s| s.samples).collect();
+        assert_eq!(wakes, [vec![1.0; 40 * FRAME]], "the wake phrase alone");
+        assert_eq!(standby.blips.load(Ordering::Relaxed), 1, "the cough");
+        assert_eq!(heard.samples, vec![3.0; 15 * FRAME]);
+
+        let (segments, session_segments) = mpsc::channel();
+        let session = SessionCapture {
+            config: TIMING,
+            segments,
+            probe: window(2),
+        };
+        // The same detector, as the manager lends it.
+        let seed = keep_heard.then_some(&heard);
+        let mut sink = session_sink(plain_sink(captured.vad), &session, seed);
+        feed(&mut sink, 4.0, 40);
+        feed(&mut sink, 0.0, 10);
+        session_segments
+            .try_iter()
+            .map(|s| (s.samples, s.onset))
+            .collect()
+    }
+
+    #[test]
+    fn a_voice_session_begins_with_the_words_standby_had_heard() {
+        let words = [vec![3.0; 15 * FRAME], vec![4.0; 40 * FRAME]].concat();
+        assert_eq!(take_over(true), [(words, Some(1))], "one utterance");
+    }
+
+    #[test]
+    fn a_hotkey_session_drops_what_standby_had_heard() {
+        assert_eq!(take_over(false), [(vec![4.0; 40 * FRAME], Some(2))]);
     }
 }

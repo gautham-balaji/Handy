@@ -13,6 +13,7 @@
 
 use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
 use crate::audio_toolkit::segmenter::{Cut, SegmenterConfig};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use voice_rules::{Action, Config, StandbyParse};
 
@@ -730,6 +731,12 @@ impl StandbyStats {
             SkipReason::Stale => self.skipped_stale += 1,
             SkipReason::RateLimited => self.rate_limited += 1,
         }
+    }
+
+    /// Moves what the standby sink counted since the last call into `blips`.
+    /// The sink drops those itself, so they never come by as segments.
+    pub(crate) fn take_blips(&mut self, sink_count: &AtomicU64) {
+        self.blips += sink_count.swap(0, Ordering::Relaxed);
     }
 
     /// Logs the counts and starts over, at most every 10 minutes. The first
@@ -1554,6 +1561,25 @@ mod tests {
         stats.log_if_due(at(601), |_, _| panic!("too early again"));
         stats.log_if_due(at(1200), |_, n| seen.push(n[0]));
         assert_eq!(seen, [("segments", 3), ("segments", 0)]);
+    }
+
+    #[test]
+    fn the_stats_line_counts_the_blips_the_sink_dropped() {
+        let t0 = Instant::now();
+        let sink = AtomicU64::new(2);
+        let mut stats = StandbyStats::default();
+        stats.log_if_due(t0, |_, _| panic!("the first call starts the clock"));
+        stats.take_blips(&sink);
+        sink.fetch_add(3, Ordering::Relaxed);
+        stats.take_blips(&sink);
+        stats.take_blips(&sink); // each counts once
+        let mut line = String::new();
+        stats.log_if_due(t0 + STATS_EVERY, |code, n| line = standby_line(code, n));
+        assert!(
+            line.starts_with("standby stats segments=0 blips=5 "),
+            "{line}"
+        );
+        assert_eq!(stats.blips, 0);
     }
 
     #[test]
