@@ -277,6 +277,9 @@ pub struct TranscriptionManager {
     job_active: Arc<AtomicBool>,
     /// handy-voice: a hands-free session is live; keep the model loaded.
     session_hold: Arc<AtomicBool>,
+    /// handy-voice: standby is listening; keep the model loaded, so a wake
+    /// never waits for it.
+    standby_hold: Arc<AtomicBool>,
     /// Handy's spoken-language detector, loaded in this process on first
     /// use and unloaded with the model.
     language_detector: Arc<LanguageDetector>,
@@ -301,6 +304,7 @@ impl TranscriptionManager {
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             job_active: Arc::new(AtomicBool::new(false)),
             session_hold: Arc::new(AtomicBool::new(false)),
+            standby_hold: Arc::new(AtomicBool::new(false)),
             language_detector: Arc::new(LanguageDetector::default()),
         };
 
@@ -334,7 +338,7 @@ impl TranscriptionManager {
                     let is_recording = app_handle_cloned
                         .try_state::<Arc<AudioRecordingManager>>()
                         .is_some_and(|a| a.is_recording());
-                    if is_recording || manager_cloned.job_active() {
+                    if manager_cloned.model_use(is_recording).stops_idle_timer() {
                         manager_cloned.touch_activity();
                         continue;
                     }
@@ -507,8 +511,9 @@ impl TranscriptionManager {
     pub fn maybe_unload_immediately(&self, context: &str) {
         // A file job keeps the model for its remaining chunks; it unloads
         // the model itself when it ends. A handy-voice session keeps it until
-        // the session ends, instead of reloading it for every utterance.
-        if self.job_active() || self.session_hold.load(Ordering::Acquire) {
+        // the session ends, instead of reloading it for every utterance, and
+        // standby until it is paused or turned off.
+        if self.model_use(false).forbids_immediate_unload() {
             return;
         }
         let settings = get_settings(&self.app_handle);
@@ -798,6 +803,25 @@ impl TranscriptionManager {
         self.session_hold.store(hold, Ordering::Release);
     }
 
+    /// handy-voice: while set, neither the idle watcher nor
+    /// [`Self::maybe_unload_immediately`] unloads the model. Set while standby
+    /// listens. Whoever clears it then calls `maybe_unload_immediately`,
+    /// because the watcher skips that setting. An unload the user asks for is
+    /// never held back.
+    #[allow(dead_code)] // wired in batch 2b
+    pub fn set_standby_hold(&self, hold: bool) {
+        self.standby_hold.store(hold, Ordering::Release);
+    }
+
+    fn model_use(&self, recording: bool) -> ModelUse {
+        ModelUse {
+            recording,
+            job: self.job_active(),
+            session: self.session_hold.load(Ordering::Acquire),
+            standby: self.standby_hold.load(Ordering::Acquire),
+        }
+    }
+
     /// Refuses a model switch, unload or delete while a file job holds the
     /// model.
     pub fn ensure_model_unlocked(&self) -> std::result::Result<(), String> {
@@ -1000,6 +1024,39 @@ impl TranscriptionManager {
         self.complete(started, samples, live)
     }
 
+    /// handy-voice standby: the words in a short clip, for its caller alone.
+    /// Nobody asked for this speech to be written down, so nothing is saved,
+    /// no text or per-run line is logged, and the model stays loaded. The text
+    /// is what [`Self::transcribe`] returns for the same clip, except that
+    /// standby is English only, so no language is ever detected.
+    ///
+    /// Waits out a model load in progress; without a loaded model it is an
+    /// error.
+    #[allow(dead_code)] // wired in batch 2b
+    pub fn transcribe_discreet(&self, audio: Vec<f32>) -> Result<String> {
+        if audio.is_empty() {
+            return Ok(String::new());
+        }
+        let mark = self.engine.cancel_mark();
+        self.touch_activity();
+        let batch = self.batch_context_with(|info, settings, plan| {
+            run_setup(info, settings, discreet_language(plan), true)
+        })?;
+        // Standby's clips are a few seconds: always one run, never chunks.
+        let (transcript, _) = self
+            .run_once(mark, audio, &batch.setup.run_options, &batch.active_model)
+            .map_err(engine_error)?;
+        let (text, model_detected_language) = join_chunks(vec![transcript]);
+        Ok(finish_text_discreetly(
+            RunOutcome {
+                setup: batch.setup,
+                text,
+                model_detected_language,
+            },
+            &batch.settings,
+        ))
+    }
+
     /// The final text of one transcription, from its live result or else a
     /// batch run of `audio`. Every transcription finishes here.
     fn complete(
@@ -1084,6 +1141,14 @@ impl TranscriptionManager {
     /// `audio` runs with: the loaded model, the settings, and the language
     /// resolved for it.
     fn batch_context(&self, audio: &[f32]) -> Result<BatchContext> {
+        self.batch_context_with(|info, settings, plan| self.setup_for(info, settings, plan, audio))
+    }
+
+    /// [`Self::batch_context`], with `setup` choosing the run setup.
+    fn batch_context_with(
+        &self,
+        setup: impl FnOnce(&LoadedInfo, &AppSettings, &Plan) -> RunSetup,
+    ) -> Result<BatchContext> {
         {
             let mut is_loading = self.is_loading.lock().unwrap();
             while *is_loading {
@@ -1103,7 +1168,7 @@ impl TranscriptionManager {
             .get_current_model()
             .unwrap_or_else(|| settings.selected_model.clone());
         let plan = self.language_plan(&settings, &active_model, &info);
-        let setup = self.setup_for(&info, &settings, &plan, audio);
+        let setup = setup(&info, &settings, &plan);
         Ok(BatchContext {
             info,
             settings,
@@ -1155,7 +1220,7 @@ impl TranscriptionManager {
             language.intent(),
             language.source
         );
-        run_setup(info, settings, language)
+        run_setup(info, settings, language, false)
     }
 
     /// The first window of speech in `audio`: silence is always cut out by
@@ -1225,6 +1290,22 @@ impl TranscriptionManager {
         run_options: &RunOptions,
         active_model: &str,
     ) -> Result<Transcript, EngineError> {
+        let (transcript, echoed) = self.run_once(mark, pcm, run_options, active_model)?;
+        if echoed {
+            info!("The model returned the custom words, not speech; dropping them");
+        }
+        Ok(transcript)
+    }
+
+    /// [`Self::run_batch`] without its log line: also returns whether the
+    /// model only read the custom words back, which leaves the text empty.
+    fn run_once(
+        &self,
+        mark: CancelMark,
+        pcm: Vec<f32>,
+        run_options: &RunOptions,
+        active_model: &str,
+    ) -> Result<(Transcript, bool), EngineError> {
         self.touch_activity();
         self.engine
             .transcribe_since(mark, pcm, run_options.clone())
@@ -1234,12 +1315,38 @@ impl TranscriptionManager {
                 }
             })
             .map(|mut transcript| {
-                if echoes_vocabulary(&transcript.text, &run_options.vocabulary) {
-                    info!("The model returned the custom words, not speech; dropping them");
+                let echoed = echoes_vocabulary(&transcript.text, &run_options.vocabulary);
+                if echoed {
                     transcript.text.clear();
                 }
-                transcript
+                (transcript, echoed)
             })
+    }
+}
+
+/// What is using the loaded model right now.
+#[derive(Debug, Clone, Copy)]
+struct ModelUse {
+    recording: bool,
+    /// A file job is queued or running.
+    job: bool,
+    /// handy-voice: a hands-free session is live.
+    session: bool,
+    /// handy-voice: standby is listening.
+    standby: bool,
+}
+
+impl ModelUse {
+    /// Whether the idle watcher counts this as activity. A session is always
+    /// recording, so it needs no case of its own.
+    fn stops_idle_timer(self) -> bool {
+        self.recording || self.job || self.standby
+    }
+
+    /// Whether "unload immediately" has to wait. A recording does not count:
+    /// this is asked when one ends.
+    fn forbids_immediate_unload(self) -> bool {
+        self.job || self.session || self.standby
     }
 }
 
@@ -1286,6 +1393,40 @@ fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> String {
         &output_language,
         &setup.languages,
     )
+}
+
+/// handy-voice: [`finish_text`] without a log line. Where nothing says what
+/// language the text is in, it is taken as English, the only one standby
+/// knows, instead of being detected from the words.
+fn finish_text_discreetly(outcome: RunOutcome, settings: &AppSettings) -> String {
+    let RunOutcome {
+        setup,
+        text,
+        model_detected_language,
+    } = outcome;
+    let output_language = match setup.output_language(settings, model_detected_language) {
+        OutputLanguageEvidence::Unknown => OutputLanguageEvidence::ModelConstrained("en".into()),
+        known => known,
+    };
+    post_process_transcription_text(
+        text,
+        settings,
+        setup.custom_words_prompted(),
+        &output_language,
+        &setup.languages,
+    )
+}
+
+/// handy-voice: the language a standby clip runs in. Where dictation would
+/// detect it from the audio, standby takes English.
+fn discreet_language(plan: &Plan) -> LanguageDecision {
+    if plan.detects() {
+        return LanguageDecision {
+            language: Some("en".to_string()),
+            source: LanguageSource::Fallback,
+        };
+    }
+    plan.decide(None, |_, _| Err(IdentifyError::Missing))
 }
 
 /// How every run of one transcription (each chunk, or a whole clip) is
@@ -1339,19 +1480,26 @@ impl RunSetup {
 
 /// The loaded model's live capabilities (cheap GGUF-metadata reads) are the
 /// source of truth, not the ModelManager copy; translate is gated on what the
-/// model advertises.
-fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecision) -> RunSetup {
+/// model advertises. `discreet` (handy-voice standby) logs nothing.
+fn run_setup(
+    info: &LoadedInfo,
+    settings: &AppSettings,
+    language: LanguageDecision,
+    discreet: bool,
+) -> RunSetup {
     let model_supports_translate = info.capabilities.supports_translate;
     let languages = info.capabilities.languages.clone();
-    debug!(
-        "transcribe-cpp model '{}' on '{}': initial_prompt={}, vocabulary={}, translate={}, languages={:?}",
-        settings.selected_model,
-        info.backend,
-        info.supports_initial_prompt,
-        info.supports_vocabulary,
-        model_supports_translate,
-        languages
-    );
+    if !discreet {
+        debug!(
+            "transcribe-cpp model '{}' on '{}': initial_prompt={}, vocabulary={}, translate={}, languages={:?}",
+            settings.selected_model,
+            info.backend,
+            info.supports_initial_prompt,
+            info.supports_vocabulary,
+            model_supports_translate,
+            languages
+        );
+    }
 
     let run_plan = transcribe_cpp_run_plan(
         settings.translate_to_english,
@@ -1361,7 +1509,8 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
     );
     let output_was_translated = run_plan.target_language.as_deref() == Some("en");
     let applied_language_hint = run_plan.language.clone();
-    if applied_language_hint.is_none()
+    if !discreet
+        && applied_language_hint.is_none()
         && matches!(
             language.source,
             LanguageSource::Detected | LanguageSource::Fallback
@@ -1392,12 +1541,14 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
         ..Default::default()
     };
 
-    debug!(
-        "transcribe-cpp run: task={:?}, language={:?}, vocabulary_terms={}",
-        run_options.task,
-        run_options.language,
-        run_options.vocabulary.len()
-    );
+    if !discreet {
+        debug!(
+            "transcribe-cpp run: task={:?}, language={:?}, vocabulary_terms={}",
+            run_options.task,
+            run_options.language,
+            run_options.vocabulary.len()
+        );
+    }
 
     RunSetup {
         run_options,
@@ -2489,6 +2640,137 @@ mod tests {
             assert!(!echoes_vocabulary(speech, &words), "{speech}");
         }
         assert!(!echoes_vocabulary("Handy Qwen VRAM", &[]));
+    }
+
+    // handy-voice standby.
+
+    #[test]
+    fn standby_holds_the_model_and_changes_nothing_when_off() {
+        for bits in 0..8 {
+            let on = |i: u32| bits & (1 << i) != 0;
+            let off = ModelUse {
+                recording: on(0),
+                job: on(1),
+                session: on(2),
+                standby: false,
+            };
+            // What Handy did before standby existed.
+            assert_eq!(off.stops_idle_timer(), off.recording || off.job);
+            assert_eq!(off.forbids_immediate_unload(), off.job || off.session);
+
+            let standby = ModelUse {
+                standby: true,
+                ..off
+            };
+            assert!(standby.stops_idle_timer(), "{standby:?}");
+            assert!(standby.forbids_immediate_unload(), "{standby:?}");
+        }
+    }
+
+    fn model(codes: &[&str], supports_vocabulary: bool) -> LoadedInfo {
+        LoadedInfo {
+            arch: String::new(),
+            variant: String::new(),
+            backend: "cpu".to_string(),
+            device: String::new(),
+            device_uuid: None,
+            on_gpu: false,
+            capabilities: transcribe_cpp::Capabilities {
+                native_sample_rate: 16_000,
+                languages: languages(codes),
+                translate_target_languages: Vec::new(),
+                max_timestamp_kind: transcribe_cpp::TimestampKind::None,
+                supports_language_detect: false,
+                supports_translate: false,
+                supports_streaming: false,
+                supports_spec_decode: false,
+                max_audio_ms: 0,
+            },
+            supports_initial_prompt: false,
+            supports_long_form: false,
+            supports_vocabulary,
+        }
+    }
+
+    #[test]
+    fn standby_takes_the_chosen_language_and_never_detects_one() {
+        let fixed = Plan::Fixed {
+            language: "de".to_string(),
+            source: LanguageSource::Selected,
+        };
+        assert_eq!(discreet_language(&fixed).intent(), "de");
+        assert_eq!(discreet_language(&Plan::Native).intent(), "auto");
+        let detect = Plan::Detect {
+            languages: languages(&["de", "en"]),
+            allowed: languages(&["de", "en"]),
+            fallback: crate::language_detection::DetectFallback::FirstLanguage,
+        };
+        assert_eq!(discreet_language(&detect).intent(), "en");
+    }
+
+    #[test]
+    fn standby_hears_the_same_words_as_dictation() {
+        let settings = AppSettings {
+            selected_language: "en".to_string(),
+            custom_words: languages(&["Jarvis"]),
+            ..Default::default()
+        };
+        // One English model, one of several languages, one that takes the
+        // custom words itself.
+        for info in [
+            model(&["en"], false),
+            model(&["en", "de"], false),
+            model(&["en"], true),
+        ] {
+            let outcome = |discreet| {
+                let language = LanguageDecision {
+                    language: Some("en".to_string()),
+                    source: LanguageSource::Selected,
+                };
+                RunOutcome {
+                    setup: run_setup(&info, &settings, language, discreet),
+                    text: "um hey jarvis  scroll down".to_string(),
+                    model_detected_language: None,
+                }
+            };
+            let (normal, discreet) = (outcome(false), outcome(true));
+            let options = |o: &RunOutcome| {
+                let run = &o.setup.run_options;
+                (run.language.clone(), run.vocabulary.clone())
+            };
+            assert_eq!(options(&normal), options(&discreet));
+            assert_eq!(
+                finish_text(normal, &settings),
+                finish_text_discreetly(discreet, &settings)
+            );
+        }
+    }
+
+    #[test]
+    fn standby_takes_text_of_an_unknown_language_as_english() {
+        let settings = AppSettings {
+            selected_language: "auto".to_string(),
+            ..Default::default()
+        };
+        let language = LanguageDecision {
+            language: None,
+            source: LanguageSource::Model,
+        };
+        let text = |raw: &str| {
+            let outcome = RunOutcome {
+                setup: run_setup(
+                    &model(&["en", "de"], false),
+                    &settings,
+                    language.clone(),
+                    true,
+                ),
+                text: raw.to_string(),
+                model_detected_language: None,
+            };
+            finish_text_discreetly(outcome, &settings)
+        };
+        assert_eq!(text("um hey Jarvis"), "hey Jarvis", "an English filler");
+        assert_eq!(text("."), "", "no words at all");
     }
 }
 
