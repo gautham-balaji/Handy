@@ -445,7 +445,7 @@ fn doc_json_blocks() -> Vec<&'static str> {
 }
 #[test] fn rules_file_doc_example_is_the_defaults() {
     let blocks = doc_json_blocks();
-    assert_eq!(blocks.len(), 5);
+    assert_eq!(blocks.len(), 6);
     assert_eq!(json(blocks[0]), Config::default());
     assert!(blocks[0].contains("\"jarvis_commands\"") && blocks[0].contains("\"jarvis_rate_limit\""));
     // The "mishearing a lone send" example adds seven and 7 back.
@@ -461,6 +461,15 @@ fn doc_json_blocks() -> Vec<&'static str> {
     assert_eq!(parse_command("Jarvis cancel", &c, false).parse, CommandParse::Command(Action::Stop));
     assert_eq!(parse_command("Jarvis scroll down", &c, false).parse, CommandParse::Unmatched);
     assert_eq!(parse_command("Jarvis press entre", &json(blocks[4]), false).parse, CommandParse::NotCommand);
+    // The standby example: a bare start phrase, and one more direct command.
+    use voice_rules::{parse_standby, CommandId, StandbyParse};
+    let c = json(blocks[5]);
+    assert_eq!(parse_standby("Start listening.", &c, false), StandbyParse::StartSession);
+    assert_eq!(parse_standby("Hey Jarvis", &c, false), StandbyParse::StartSession);
+    let mut commands = Config::default().standby_commands;
+    commands.push(CommandId::NewTab);
+    commands.sort();
+    assert_eq!(c.standby_commands, commands);
 }
 
 // ---- diagnostics: why a "send"-like ending did not send (reason codes only)

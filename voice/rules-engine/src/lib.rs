@@ -40,14 +40,17 @@
 //!
 //! Jarvis voice commands ("Jarvis, scroll down") are recognized by a separate
 //! function, `parse_command`, which the caller asks before `process()`; see
-//! the `jarvis` module.
+//! the `jarvis` module. `parse_standby` does the same for hands-free standby;
+//! see the `standby` module.
 
 mod jarvis;
+mod standby;
 
 pub use jarvis::{
     parse_command, Action, CommandId, CommandOutput, CommandParse, KeyId, RateLimit,
     ScrollNotches, UnmatchedPolicy,
 };
+pub use standby::{parse_standby, StandbyParse};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -158,6 +161,34 @@ pub struct Config {
     pub jarvis_confirm_timeout_ms: u32,
     /// Replies that confirm a pending action (used by the app, v1.2).
     pub jarvis_confirm_words: Vec<String>,
+    /// Whole utterances that start a session from standby. Empty: no voice
+    /// starts.
+    pub standby_start_phrases: Vec<String>,
+    /// Whole utterances that pause standby.
+    pub standby_pause_phrases: Vec<String>,
+    /// Commands that may run directly in standby (checked by the app).
+    pub standby_commands: Vec<CommandId>,
+    /// Keys "press <key>" may send directly in standby (checked by the app).
+    pub standby_keys: Vec<KeyId>,
+    // The rest of the standby keys are used by the app only.
+    /// Silence after speech that ends a standby utterance.
+    pub standby_silence_ms: u32,
+    /// Standby utterances with less voice than this are dropped.
+    pub standby_min_speech_ms: u32,
+    /// Longer utterances are dropped without being transcribed.
+    pub standby_max_utterance_ms: u32,
+    pub standby_max_transcriptions_per_min: u32,
+    /// The first pause after the limit above is reached; it doubles.
+    pub standby_backoff_s: u32,
+    pub standby_pause_on_battery: bool,
+    pub standby_pause_when_mic_busy: bool,
+    pub standby_pause_fullscreen: bool,
+    /// Pause after this many hours with no wake; 0 is off.
+    pub standby_max_hours: u32,
+    /// Allow Enter after a paste in voice-started sessions.
+    pub standby_session_send: bool,
+    /// End a voice-started session after this long with no speech; 0 is off.
+    pub standby_session_idle_timeout_s: u32,
 }
 
 /// A whole-phrase text correction: every `from` (ASCII case-insensitive, not
@@ -204,6 +235,21 @@ impl Default for Config {
             },
             jarvis_confirm_timeout_ms: 5000,
             jarvis_confirm_words: strings(&["yes", "confirm", "do it"]),
+            standby_start_phrases: standby::default_start_phrases(),
+            standby_pause_phrases: standby::default_pause_phrases(),
+            standby_commands: standby::default_commands(),
+            standby_keys: standby::default_keys(),
+            standby_silence_ms: 800,
+            standby_min_speech_ms: 300,
+            standby_max_utterance_ms: 4500,
+            standby_max_transcriptions_per_min: 20,
+            standby_backoff_s: 60,
+            standby_pause_on_battery: false,
+            standby_pause_when_mic_busy: true,
+            standby_pause_fullscreen: true,
+            standby_max_hours: 0,
+            standby_session_send: false,
+            standby_session_idle_timeout_s: 300,
         }
     }
 }
@@ -213,7 +259,7 @@ impl Config {
     /// `send_exact_aliases`, `send_final_aliases`, `send_phrases`,
     /// `send_blocked_prev`, `stop_phrases` (lists of strings), `send_relaxed`
     /// (bool), `replacements` (a list of `{"from": ..., "to": ...}`) and the
-    /// `jarvis_*` keys (see `docs/RULES-FILE.md`).
+    /// `jarvis_*` and `standby_*` keys (see `docs/RULES-FILE.md`).
     /// Missing keys keep their defaults and unknown keys are ignored. Invalid
     /// JSON or a key of the wrong type is an error; the message names the
     /// problem (and a line and column), never the file's values.
@@ -244,6 +290,7 @@ impl Config {
             cfg.replacements = replacement_list(v)?;
         }
         jarvis::read_rules_file(obj, &mut cfg)?;
+        standby::read_rules_file(obj, &mut cfg)?;
         Ok(cfg)
     }
 }

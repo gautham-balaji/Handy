@@ -393,7 +393,7 @@ pub(crate) fn read_rules_file(obj: &Map<String, Value>, cfg: &mut Config) -> Res
     check_unique("jarvis_keys", &cfg.jarvis_keys)
 }
 
-fn whole_number(key: &str, v: &Value, min: u32, max: u32) -> Result<u32, String> {
+pub(crate) fn whole_number(key: &str, v: &Value, min: u32, max: u32) -> Result<u32, String> {
     v.as_u64()
         .and_then(|n| u32::try_from(n).ok())
         .filter(|n| (min..=max).contains(n))
@@ -524,13 +524,25 @@ pub(crate) fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// What the word `jarvis` in a phrase matches: itself and every alias.
+fn names(cfg: &Config) -> Vec<Vec<String>> {
+    std::iter::once(vec![NAME.to_string()])
+        .chain(cfg.jarvis_name_aliases.iter().map(|a| words(a)))
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// Whether `phrase` covers all of `input`, with `jarvis` in it matching any
+/// alias. An empty phrase never does.
+pub(crate) fn is_whole(phrase: &str, input: &[String], cfg: &Config) -> bool {
+    let pattern = words(phrase);
+    !pattern.is_empty() && prefix_lens(&pattern, input, &names(cfg)).contains(&input.len())
+}
+
 /// How many of the first `input` words the longest matching wake phrase
 /// covers, if any.
 fn wake_len(input: &[String], cfg: &Config) -> Option<usize> {
-    let names: Vec<Vec<String>> = std::iter::once(vec![NAME.to_string()])
-        .chain(cfg.jarvis_name_aliases.iter().map(|a| words(a)))
-        .filter(|n| !n.is_empty())
-        .collect();
+    let names = names(cfg);
     cfg.jarvis_wake_phrases
         .iter()
         .map(|p| words(p))
@@ -562,7 +574,7 @@ fn prefix_lens(pattern: &[String], input: &[String], names: &[Vec<String>]) -> V
 }
 
 /// The word count of the longest phrase in `phrases` that ends `rest`.
-fn longest_suffix(rest: &[String], phrases: &[String]) -> Option<usize> {
+pub(crate) fn longest_suffix(rest: &[String], phrases: &[String]) -> Option<usize> {
     phrases
         .iter()
         .map(|p| words(p))
