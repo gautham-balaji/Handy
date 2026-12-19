@@ -2,14 +2,15 @@ use crate::audio_toolkit::{
     audio::{AudioFrameCallback, LevelCallback, OnsetProbe, Segment},
     segmenter::SegmenterConfig,
     vad::{
-        frames_for_duration_ms, EarshotVad, SmoothedVad, VAD_OFFLINE_HANGOVER_MS, VAD_ONSET_MS,
-        VAD_PREFILL_MS, VAD_STREAMING_HANGOVER_MS,
+        frames_for_duration_ms, EarshotVad, SmoothedVad, VadFrame, VadTailReport,
+        VAD_OFFLINE_HANGOVER_MS, VAD_ONSET_MS, VAD_PREFILL_MS, VAD_STREAMING_HANGOVER_MS,
     },
     CaptureSink, CaptureVad, SileroVad, SpeechScorer, VadPolicy, VoiceActivityDetector,
 };
 use crate::helpers::clamshell;
 use crate::managers::transcription::StreamRouter;
-use crate::notices::NoticeCode;
+use crate::notices::{self, Notice, NoticeCode, NoticeSource};
+use crate::overlay;
 use crate::settings::{get_settings, write_settings, AppSettings, VadBackend};
 use crate::standby;
 use crate::utils;
@@ -528,6 +529,140 @@ impl OpenMicrophone {
     }
 }
 
+/* ---------- handy-voice: what standby's supervisor asks ------------------- */
+
+/// How the microphone does while standby wants it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandbyMicrophone {
+    /// It delivered sound since standby last started to listen.
+    Works,
+    /// So far every sample was exactly zero: muted, blocked, or just opened.
+    Silent,
+    /// It did not open, or it stopped.
+    Failed,
+    /// The system's privacy settings keep Handy from it.
+    Blocked,
+}
+
+/// The notice for a microphone that standby gave up on. `error`: what opening
+/// it reported, if that failed.
+fn standby_notice_code(trouble: StandbyMicrophone, error: Option<NoticeCode>) -> NoticeCode {
+    match trouble {
+        StandbyMicrophone::Blocked => NoticeCode::MicPermissionDenied,
+        StandbyMicrophone::Silent => NoticeCode::MicrophoneSilent,
+        StandbyMicrophone::Works | StandbyMicrophone::Failed => {
+            error.unwrap_or(NoticeCode::RecordingFailed)
+        }
+    }
+}
+
+/// Passes everything on to `inner` unchanged, and notes when a sample was not
+/// zero. A blocked or muted microphone delivers nothing but zeros.
+struct SoundNoticing<V> {
+    inner: V,
+    heard_sound: Arc<AtomicBool>,
+}
+
+impl<V: VoiceActivityDetector> VoiceActivityDetector for SoundNoticing<V> {
+    fn push_frame<'a>(&'a mut self, frame: &'a [f32]) -> anyhow::Result<VadFrame<'a>> {
+        if frame.iter().any(|sample| *sample != 0.0) {
+            self.heard_sound.store(true, Ordering::Relaxed);
+        }
+        self.inner.push_frame(frame)
+    }
+
+    fn frame_samples(&self) -> usize {
+        self.inner.frame_samples()
+    }
+
+    fn set_hangover_frames(&mut self, frames: usize) {
+        self.inner.set_hangover_frames(frames);
+    }
+
+    fn tail_report(&self) -> Option<VadTailReport> {
+        self.inner.tail_report()
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+/// Whether another program records, such as a call. `sessions`: the process
+/// and "is it active" of each capture session; `own`: Handy's process.
+pub fn mic_is_busy(sessions: &[(u32, bool)], own: u32) -> bool {
+    sessions.iter().any(|(pid, active)| *active && *pid != own)
+}
+
+/// Reads the capture sessions on the default microphone. Opens no microphone.
+/// Belongs to the thread that made it, which must not be the main thread: the
+/// calls can take a while.
+pub struct CaptureSessions {
+    #[cfg(target_os = "windows")]
+    com_started: bool,
+    _this_thread_only: std::marker::PhantomData<*const ()>,
+}
+
+impl CaptureSessions {
+    pub fn new() -> Self {
+        Self {
+            // It fails where COM already runs in another mode, which is fine.
+            #[cfg(target_os = "windows")]
+            com_started: unsafe {
+                use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+                CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()
+            },
+            _this_thread_only: std::marker::PhantomData,
+        }
+    }
+
+    /// The process and "is it active" of each session, or the error code.
+    #[cfg(target_os = "windows")]
+    pub fn list(&self) -> Result<Vec<(u32, bool)>, u32> {
+        use windows::core::Interface;
+        use windows::Win32::{
+            Media::Audio::{
+                eCapture, eConsole, AudioSessionStateActive, IAudioSessionControl2,
+                IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+            },
+            System::Com::{CoCreateInstance, CLSCTX_ALL},
+        };
+
+        let read = || -> windows::core::Result<Vec<(u32, bool)>> {
+            unsafe {
+                let devices: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let microphone = devices.GetDefaultAudioEndpoint(eCapture, eConsole)?;
+                let manager: IAudioSessionManager2 = microphone.Activate(CLSCTX_ALL, None)?;
+                let sessions = manager.GetSessionEnumerator()?;
+                (0..sessions.GetCount()?)
+                    .map(|i| {
+                        let session = sessions.GetSession(i)?;
+                        let active = session.GetState()? == AudioSessionStateActive;
+                        let pid = session.cast::<IAudioSessionControl2>()?.GetProcessId()?;
+                        Ok((pid, active))
+                    })
+                    .collect()
+            }
+        };
+        read().map_err(|e| e.code().0 as u32)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn list(&self) -> Result<Vec<(u32, bool)>, u32> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for CaptureSessions {
+    fn drop(&mut self) {
+        if self.com_started {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 /// The notice for a recording that couldn't start.
 pub fn recording_notice_code(error: &anyhow::Error) -> NoticeCode {
     match error
@@ -596,6 +731,7 @@ pub fn create_smoothed_detector(
 fn create_capture_vad(
     backend: VadBackend,
     app_handle: &tauri::AppHandle,
+    heard_sound: &Arc<AtomicBool>,
 ) -> Result<CaptureVad, anyhow::Error> {
     let smoothed_vad = create_smoothed_detector(backend, app_handle)?;
     let frame_samples = smoothed_vad.frame_samples();
@@ -609,7 +745,10 @@ fn create_capture_vad(
     );
 
     Ok(CaptureVad::new(
-        Box::new(smoothed_vad),
+        Box::new(SoundNoticing {
+            inner: smoothed_vad,
+            heard_sound: Arc::clone(heard_sound),
+        }),
         offline_hangover_frames,
         streaming_hangover_frames,
     ))
@@ -739,6 +878,10 @@ pub struct AudioRecordingManager {
     /// handy-voice: standby is on and not paused, also while a recording has
     /// taken the microphone from it.
     standby_active: Arc<AtomicBool>,
+    /// handy-voice: why standby's last start failed, if it did.
+    standby_error: Arc<Mutex<Option<NoticeCode>>>,
+    /// handy-voice: a sample was not zero since standby last started.
+    heard_sound: Arc<AtomicBool>,
 }
 
 impl AudioRecordingManager {
@@ -782,6 +925,8 @@ impl AudioRecordingManager {
             cached_device: Arc::new(Mutex::new(None)),
             last_input_silent: Arc::new(AtomicBool::new(false)),
             standby_active: Arc::new(AtomicBool::new(false)),
+            standby_error: Arc::new(Mutex::new(None)),
+            heard_sound: Arc::new(AtomicBool::new(false)),
         };
 
         // Always-on?  Open immediately.
@@ -936,7 +1081,11 @@ impl AudioRecordingManager {
         let mut vad = self.vad.lock().unwrap();
         if matches!(*vad, VadSlot::Unloaded) {
             let settings = get_settings(&self.app_handle);
-            *vad = VadSlot::Idle(create_capture_vad(settings.vad_backend, &self.app_handle)?);
+            *vad = VadSlot::Idle(create_capture_vad(
+                settings.vad_backend,
+                &self.app_handle,
+                &self.heard_sound,
+            )?);
         }
         Ok(())
     }
@@ -1424,16 +1573,19 @@ impl AudioRecordingManager {
         }
         // Keep the stream a recording just left, if it is still open.
         self.close_generation.fetch_add(1, Ordering::SeqCst);
+        self.heard_sound.store(false, Ordering::Relaxed);
         // Offline VAD: its short hangover is what the segmenter's silence
         // counts on.
         match self.start_capture(VadPolicy::Offline, |sink| standby_sink(sink, &capture)) {
             Ok(_) => {
                 self.set_state(&mut state, RecordingState::Standby);
                 self.standby_active.store(true, Ordering::Release);
+                *self.standby_error.lock().unwrap() = None;
                 Ok(())
             }
             Err(e) => {
                 self.standby_active.store(false, Ordering::Release);
+                *self.standby_error.lock().unwrap() = Some(recording_notice_code(&e));
                 self.close_stream_unless_always_on();
                 Err(e)
             }
@@ -1461,6 +1613,61 @@ impl AudioRecordingManager {
     /// Whether standby's capture has the microphone right now.
     pub fn standby_is_listening(&self) -> bool {
         matches!(*self.state.lock().unwrap(), RecordingState::Standby)
+    }
+
+    /// How the microphone does, or why standby could not open it. `None` when
+    /// neither can be told, as while a recording has it. Only reads flags.
+    pub fn standby_microphone(&self) -> Option<StandbyMicrophone> {
+        match *self.state.lock().unwrap() {
+            RecordingState::Standby => {
+                let failed = self
+                    .recorder
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(OpenMicrophone::needs_reopen);
+                Some(if failed {
+                    StandbyMicrophone::Failed
+                } else if self.heard_sound.load(Ordering::Relaxed) {
+                    StandbyMicrophone::Works
+                } else {
+                    StandbyMicrophone::Silent
+                })
+            }
+            RecordingState::Idle => match *self.standby_error.lock().unwrap() {
+                Some(NoticeCode::MicPermissionDenied) => Some(StandbyMicrophone::Blocked),
+                Some(_) => Some(StandbyMicrophone::Failed),
+                None => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Raises the notice for a microphone that standby gave up on, or clears
+    /// it once the microphone works again. Not while holding standby's lock.
+    pub fn report_standby_microphone(&self, microphone: StandbyMicrophone) {
+        if microphone == StandbyMicrophone::Works {
+            for code in [
+                NoticeCode::MicPermissionDenied,
+                NoticeCode::MicrophoneSilent,
+                NoticeCode::NoMicrophone,
+                NoticeCode::RecordingFailed,
+            ] {
+                notices::clear_matching(&self.app_handle, NoticeSource::Dictation, Some(code));
+            }
+            return;
+        }
+        let error = *self.standby_error.lock().unwrap();
+        let notice = Notice::new(
+            standby_notice_code(microphone, error),
+            NoticeSource::Dictation,
+        );
+        // A recording in progress keeps the overlay.
+        if overlay::is_session_showing() {
+            notices::raise_without_overlay(&self.app_handle, notice);
+        } else {
+            notices::raise(&self.app_handle, notice);
+        }
     }
 
     /// Stops the capture standby runs and returns what it had heard since its
@@ -1500,7 +1707,7 @@ impl AudioRecordingManager {
             ));
         }
 
-        let replacement = create_capture_vad(backend, &self.app_handle)?;
+        let replacement = create_capture_vad(backend, &self.app_handle, &self.heard_sound)?;
         let was_open = *self.is_open.lock().unwrap();
 
         // Invalidate any delayed close before swapping the detector.
@@ -1737,7 +1944,6 @@ impl AudioRecordingManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio_toolkit::vad::VadFrame;
     use handy_recorder::{AudioChunk, Sink};
 
     // Read only, so running the tests never mutes anything.
@@ -1789,6 +1995,61 @@ mod tests {
             recording_notice_code(&anyhow::anyhow!("Already recording")),
             NoticeCode::RecordingFailed
         );
+    }
+
+    #[test]
+    fn only_another_active_program_makes_the_microphone_busy() {
+        let own = 7;
+        for (sessions, busy) in [
+            (&[][..], false),
+            (&[(own, true)], false),
+            (&[(8, false)], false),
+            (&[(own, true), (8, false), (9, false)], false),
+            (&[(8, true)], true),
+            (&[(own, true), (8, false), (9, true)], true),
+            (&[(own, false), (8, true)], true),
+        ] {
+            assert_eq!(mic_is_busy(sessions, own), busy, "{sessions:?}");
+        }
+    }
+
+    #[test]
+    fn each_microphone_trouble_has_its_notice() {
+        use StandbyMicrophone::*;
+        for (trouble, error, code) in [
+            (
+                Blocked,
+                Some(NoticeCode::MicPermissionDenied),
+                NoticeCode::MicPermissionDenied,
+            ),
+            (Silent, None, NoticeCode::MicrophoneSilent),
+            (
+                Failed,
+                Some(NoticeCode::NoMicrophone),
+                NoticeCode::NoMicrophone,
+            ),
+            // It opened and then stopped.
+            (Failed, None, NoticeCode::RecordingFailed),
+        ] {
+            assert_eq!(standby_notice_code(trouble, error), code, "{trouble:?}");
+        }
+    }
+
+    #[test]
+    fn noticing_sound_changes_nothing_else() {
+        let heard_sound = Arc::new(AtomicBool::new(false));
+        let mut vad = SoundNoticing {
+            inner: FakeVad,
+            heard_sound: Arc::clone(&heard_sound),
+        };
+        assert_eq!(vad.frame_samples(), FRAME);
+        assert!(!vad.push_frame(&[0.0; FRAME]).unwrap().is_speech());
+        assert!(!heard_sound.load(Ordering::Relaxed), "digital silence");
+        // The quietest sound is no speech, but the microphone works.
+        let quiet = [0.0, 0.0, -1e-9, 0.0];
+        assert!(!vad.push_frame(&quiet).unwrap().is_speech());
+        assert!(heard_sound.load(Ordering::Relaxed));
+        assert!(vad.push_frame(&[0.5; FRAME]).unwrap().is_speech());
     }
 
     #[test]

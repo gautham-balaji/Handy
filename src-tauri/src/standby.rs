@@ -6,7 +6,9 @@
 //! ([`StandbyController`]), which speech is worth transcribing ([`AsrGate`]),
 //! what a transcript means ([`act_on`]) and what pauses standby
 //! ([`pause_reasons`]). Those open no microphone, play nothing and send no
-//! input; the app does that through [`StandbyHost`] and [`WorkerHost`].
+//! input; the app does that through [`StandbyHost`] and [`WorkerHost`]. The
+//! [`Supervisor`] asks the computer about battery, lock, sleep, calls and
+//! fullscreen apps through [`Probe`], and looks after a dead microphone.
 //!
 //! Privacy: speech that is not a wake phrase or a command is transcribed only
 //! to be discarded. Nothing here returns or logs any of its words, and
@@ -16,7 +18,10 @@ use crate::audio_toolkit::audio::Segment;
 use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
 use crate::audio_toolkit::segmenter::{Cut, SegmenterConfig};
 use crate::jarvis_exec::{self, ArmDeadline, Beep};
-use crate::managers::audio::{pad_short_recording, AudioRecordingManager, StandbyCapture};
+use crate::managers::audio::{
+    mic_is_busy, pad_short_recording, AudioRecordingManager, CaptureSessions, StandbyCapture,
+    StandbyMicrophone,
+};
 use crate::managers::transcription::TranscriptionManager;
 use crate::overlay;
 use crate::session;
@@ -200,7 +205,6 @@ pub(crate) struct PauseInputs {
 
 /// The automatic reasons to pause right now. Some only count when the rules
 /// file asks for them.
-#[allow(dead_code)] // the supervisor, batch 3
 pub(crate) fn pause_reasons(inputs: &PauseInputs, config: &Config) -> PauseSet {
     let max_idle = Duration::from_secs(u64::from(config.standby_max_hours) * 3600);
     [
@@ -243,7 +247,6 @@ pub(crate) struct SleepDetector {
 
 impl SleepDetector {
     /// True from the first tick after a sleep until `WAKE_DELAY` later.
-    #[allow(dead_code)] // the supervisor, batch 3
     pub(crate) fn tick(&mut self, now: SystemTime) -> bool {
         match self
             .last_tick
@@ -431,6 +434,11 @@ pub(crate) trait StandbyHost {
     fn recording_has_microphone(&mut self) -> bool {
         false
     }
+    /// How the microphone does, or why it did not open; `None`: can't tell.
+    /// Called with standby's lock held, so it may only read flags.
+    fn microphone(&mut self) -> Option<StandbyMicrophone> {
+        None
+    }
     fn play(&mut self, sound: StandbySound);
     fn log(&mut self, code: &'static str);
 }
@@ -447,6 +455,9 @@ pub(crate) struct StandbyController {
     /// The indicator was asked for and does not show yet, so the microphone
     /// is still closed. Holds whether to play the on tone once it opens.
     waiting: Option<bool>,
+    /// The supervisor tries a failed microphone again. The failure had its
+    /// tone, so there is no other until the microphone proves to work.
+    quiet: bool,
     /// It has the model and the stream, also while a recording uses them.
     holds: bool,
     /// The last state logged.
@@ -463,6 +474,7 @@ impl StandbyController {
             owner: None,
             listening: false,
             waiting: None,
+            quiet: false,
             holds: false,
             logged: StandbyState::Off,
             told: None,
@@ -470,7 +482,11 @@ impl StandbyController {
     }
 
     fn presence(&self) -> Presence {
-        match (self.on, self.pauses.is_empty()) {
+        // An automatic pause that comes up during a dictation begins after it.
+        let later = self.owner.is_some()
+            && self.told == Some(Presence::On)
+            && !self.pauses.iter().any(PauseReason::is_manual);
+        match (self.on, self.pauses.is_empty() || later) {
             (false, _) => Presence::Off,
             (true, true) => Presence::On,
             (true, false) => Presence::Paused,
@@ -498,6 +514,7 @@ impl StandbyController {
         }
         self.on = true;
         self.pauses = PauseSet::default();
+        self.quiet = false;
         self.settle(host, true);
     }
 
@@ -545,8 +562,11 @@ impl StandbyController {
         }
     }
 
+    fn auto_pauses(&self) -> PauseSet {
+        self.pauses.iter().filter(|r| !r.is_manual()).collect()
+    }
+
     /// The supervisor's current reasons. The user's own pauses stay.
-    #[allow(dead_code)] // the supervisor, batch 3
     pub(crate) fn set_auto_pauses(
         &mut self,
         reasons: PauseSet,
@@ -567,8 +587,27 @@ impl StandbyController {
         } else {
             self.settle(host, true);
         }
-        if was_listening && failed {
+        if was_listening && failed && !self.quiet {
             host.play(StandbySound::Off);
+        }
+    }
+
+    fn microphone_failed(&self) -> bool {
+        self.pauses.contains(PauseReason::MicError)
+    }
+
+    /// Opens a failed microphone again, if nothing else is in the way. Makes
+    /// no sound either way: [`Self::confirm_microphone`] does once it works.
+    fn retry_microphone(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+        self.quiet = true;
+        self.pauses.remove(PauseReason::MicError);
+        self.settle(host, false);
+    }
+
+    /// The microphone delivers sound: after a retry, the on tone says so.
+    fn confirm_microphone(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+        if self.listening && std::mem::take(&mut self.quiet) {
+            host.play(StandbySound::On);
         }
     }
 
@@ -583,15 +622,16 @@ impl StandbyController {
         ] {
             self.pauses.remove(reason);
         }
+        self.quiet = false;
         self.settle(host, true);
     }
 
-    /// The tray item: pauses standby, or ends the pause.
+    /// The tray item: pauses standby, or ends the pause, whichever it shows.
     pub(crate) fn toggle(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
-        if self.pauses.is_empty() {
-            self.pause(PauseReason::Tray, host);
-        } else {
+        if self.presence() == Presence::Paused {
             self.resume(host);
+        } else {
+            self.pause(PauseReason::Tray, host);
         }
     }
 
@@ -627,7 +667,7 @@ impl StandbyController {
     /// Opens or closes the microphone to match the state. `announce`: play
     /// the on tone if standby starts listening.
     fn settle(&mut self, host: &mut (impl StandbyHost + ?Sized), announce: bool) {
-        if self.apply(host, announce) {
+        if self.apply(host, announce) && !self.quiet {
             host.play(StandbySound::Off);
         }
         self.tell(host);
@@ -700,6 +740,7 @@ impl StandbyController {
         self.listening = true;
         self.holds = true;
         if announce {
+            self.quiet = false;
             host.play(StandbySound::On);
         }
         false
@@ -750,6 +791,7 @@ struct Running {
     run: u64,
     controller: StandbyController,
     host: Box<dyn StandbyHost + Send>,
+    supervisor: Supervisor,
 }
 
 /// Holds the [`Running`] standby; empty while standby is off, and then every
@@ -793,12 +835,44 @@ impl Slot {
 
     /// Pauses or resumes. False if nothing runs.
     fn toggle(&self) -> bool {
-        let mut runs = false;
-        self.with(|controller, host| {
-            runs = true;
-            controller.toggle(host);
-        });
-        runs
+        let mut slot = self.lock();
+        let Some(running) = slot.as_mut() else {
+            return false;
+        };
+        if running.controller.presence() == Presence::Paused {
+            running.supervisor.resumed(Instant::now());
+        }
+        running.controller.toggle(running.host.as_mut());
+        if running.controller.state() == StandbyState::Off {
+            *slot = None;
+        }
+        true
+    }
+
+    /// Standby was used just now: its `standby_max_hours` start over.
+    fn used(&self, run: u64, now: Instant) {
+        if let Some(running) = self.lock().as_mut().filter(|r| r.run == run) {
+            running.supervisor.last_use = now;
+        }
+    }
+
+    /// Applies one look at the computer. `None`: standby is off, or another
+    /// `run` has taken over, so its supervisor is done.
+    fn supervise(&self, run: u64, seen: &Seen, config: &Config, now: Instant) -> Option<Next> {
+        let mut slot = self.lock();
+        let running = slot.as_mut().filter(|r| r.run == run)?;
+        let next = running.supervisor.tick(
+            seen,
+            config,
+            now,
+            &mut running.controller,
+            running.host.as_mut(),
+        );
+        if running.controller.state() == StandbyState::Off {
+            *slot = None;
+            return None;
+        }
+        Some(next)
     }
 
     fn around_microphone_change<T>(&self, change: impl FnOnce() -> T) -> T {
@@ -831,6 +905,450 @@ pub(crate) fn start_result(started: bool, session: bool) {
 /// The coordinator is idle: standby may listen again. Harmless to repeat.
 pub(crate) fn resume_if_enabled() {
     STANDBY.with(|controller, host| controller.coordinator_idle(host));
+}
+
+// ---- the supervisor
+
+/// How long the supervisor waits before each try to open a failed microphone.
+/// When the last try fails too, it says so with a notice.
+const MIC_RETRIES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+/// From then on it tries this often, without a sound.
+const MIC_RETRY_LATER: Duration = Duration::from_secs(300);
+/// A microphone that works this long has recovered: the next failure counts as
+/// the first.
+const MIC_RECOVERED: Duration = Duration::from_secs(60);
+/// Nothing but zeros for this long since standby started, and the microphone
+/// is blocked or muted. Some drivers with noise suppression are silent between
+/// words, so it is no short time, and it ends for good with the first sound.
+const SILENT_FOR: Duration = Duration::from_secs(60);
+/// The same for a try after that, so the microphone is not open for long.
+const SILENT_AGAIN_FOR: Duration = Duration::from_secs(10);
+
+/// What the supervisor asks the computer. Tests fake it. Never called with
+/// standby's lock held, as the answers can take a while.
+trait Probe {
+    fn now(&self) -> Instant;
+    /// The wall clock, which a sleep moves on.
+    fn wall(&self) -> SystemTime;
+    fn config(&self) -> Arc<Config>;
+    fn on_battery(&mut self) -> bool;
+    fn locked(&mut self) -> bool;
+    /// Whether another program records.
+    fn mic_busy(&mut self) -> bool;
+    fn fullscreen(&mut self) -> bool;
+    /// Tells the user about a microphone that standby gave up on, or
+    /// ([`StandbyMicrophone::Works`]) takes that back.
+    fn report(&mut self, microphone: StandbyMicrophone);
+}
+
+/// One look at the computer.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    wall: SystemTime,
+    on_battery: bool,
+    locked: bool,
+    mic_busy: bool,
+    fullscreen: bool,
+}
+
+/// Asks only what `config` makes a reason to pause.
+fn look(probe: &mut impl Probe, config: &Config) -> Seen {
+    Seen {
+        on_battery: config.standby_pause_on_battery && probe.on_battery(),
+        locked: probe.locked(),
+        mic_busy: config.standby_pause_when_mic_busy && probe.mic_busy(),
+        fullscreen: config.standby_pause_fullscreen && probe.fullscreen(),
+        wall: probe.wall(),
+    }
+}
+
+/// What one tick leaves to do without the lock.
+#[derive(Debug, PartialEq, Eq)]
+struct Next {
+    wait: Duration,
+    report: Option<StandbyMicrophone>,
+}
+
+/// How standby's microphone has been doing.
+#[derive(Debug, Default)]
+struct MicWatch {
+    /// In a row, the one that started it included.
+    failures: usize,
+    /// When to open it again. Set exactly while it counts as failed.
+    retry_at: Option<Instant>,
+    works_since: Option<Instant>,
+    silent_since: Option<Instant>,
+    /// It delivered sound, so silence is no sign of trouble any more.
+    heard: bool,
+    was_silent: bool,
+    /// This row of failures had its notice.
+    reported: bool,
+    /// A notice was raised and not taken back.
+    notice_up: bool,
+}
+
+impl MicWatch {
+    /// Judges the microphone while standby listens. Returns what is wrong.
+    fn trouble(
+        &mut self,
+        microphone: Option<StandbyMicrophone>,
+        now: Instant,
+    ) -> Option<StandbyMicrophone> {
+        if microphone != Some(StandbyMicrophone::Works) {
+            self.works_since = None;
+        }
+        if microphone != Some(StandbyMicrophone::Silent) {
+            self.silent_since = None;
+        }
+        match microphone? {
+            StandbyMicrophone::Works => {
+                self.heard = true;
+                let since = *self.works_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= MIC_RECOVERED {
+                    self.failures = 0;
+                    self.was_silent = false;
+                    self.reported = false;
+                }
+                None
+            }
+            StandbyMicrophone::Silent => {
+                let limit = if self.was_silent {
+                    SILENT_AGAIN_FOR
+                } else {
+                    SILENT_FOR
+                };
+                let since = *self.silent_since.get_or_insert(now);
+                (!self.heard && now.saturating_duration_since(since) >= limit)
+                    .then_some(StandbyMicrophone::Silent)
+            }
+            broken => Some(broken),
+        }
+    }
+
+    /// Plans the next try. Returns what to tell the user, if it is time to.
+    fn failed(&mut self, trouble: StandbyMicrophone, now: Instant) -> Option<StandbyMicrophone> {
+        self.failures += 1;
+        self.works_since = None;
+        self.silent_since = None;
+        self.heard = false;
+        self.was_silent = trouble == StandbyMicrophone::Silent;
+        // Trying again soon does not help against a privacy setting.
+        let soon = (trouble == StandbyMicrophone::Failed)
+            .then(|| MIC_RETRIES.get(self.failures - 1))
+            .flatten();
+        self.retry_at = Some(now + soon.copied().unwrap_or(MIC_RETRY_LATER));
+        if soon.is_some() || self.reported {
+            return None;
+        }
+        self.reported = true;
+        self.notice_up = true;
+        Some(trouble)
+    }
+}
+
+/// Decides every few seconds whether something about the computer pauses
+/// standby, and tries a failed microphone again. Lives in [`Running`], so it
+/// takes turns with clicks and wakes; its thread ([`run_supervisor`]) only
+/// looks and waits.
+struct Supervisor {
+    sleep: SleepDetector,
+    /// The reasons of the last look.
+    last: PauseSet,
+    /// The last wake or command, or when the user last turned standby on.
+    last_use: Instant,
+    mic: MicWatch,
+    /// Never sent to: dropping it, with standby, ends the thread.
+    _running: mpsc::Sender<()>,
+}
+
+impl Supervisor {
+    /// The receiver is for the thread, and closes when standby ends.
+    fn new(now: Instant) -> (Self, mpsc::Receiver<()>) {
+        let (running, stopped) = mpsc::channel();
+        let supervisor = Self {
+            sleep: SleepDetector::default(),
+            // What is already so when standby starts counts at once.
+            last: PauseReason::ALL.into_iter().collect(),
+            last_use: now,
+            mic: MicWatch::default(),
+            _running: running,
+        };
+        (supervisor, stopped)
+    }
+
+    /// The user resumed: the clock and the tries start over.
+    fn resumed(&mut self, now: Instant) {
+        self.last_use = now;
+        self.mic = MicWatch {
+            heard: self.mic.heard,
+            notice_up: self.mic.notice_up,
+            ..MicWatch::default()
+        };
+    }
+
+    fn tick(
+        &mut self,
+        seen: &Seen,
+        config: &Config,
+        now: Instant,
+        controller: &mut StandbyController,
+        host: &mut (impl StandbyHost + ?Sized),
+    ) -> Next {
+        let asleep = self.sleep.tick(seen.wall);
+        let mut report = None;
+
+        let mut mic_failed = controller.microphone_failed();
+        let trouble = if !mic_failed {
+            self.mic.retry_at = None;
+            // A stream that a sleep broke is rebuilt after it anyway.
+            let microphone = (controller.listening && !asleep)
+                .then(|| host.microphone())
+                .flatten();
+            if microphone == Some(StandbyMicrophone::Works) {
+                controller.confirm_microphone(host);
+                if std::mem::take(&mut self.mic.notice_up) {
+                    report = microphone;
+                }
+            }
+            self.mic.trouble(microphone, now)
+        } else if self.mic.retry_at.is_none() {
+            // It did not open, and nobody has planned a try yet.
+            Some(why_not_open(host))
+        } else {
+            None
+        };
+        if let Some(trouble) = trouble {
+            mic_failed = true;
+            report = self.mic.failed(trouble, now).or(report);
+        }
+
+        let reasons = pause_reasons(
+            &PauseInputs {
+                on_battery: seen.on_battery,
+                locked: seen.locked,
+                asleep,
+                mic_busy: seen.mic_busy,
+                fullscreen: seen.fullscreen,
+                mic_failed,
+                since_wake: now.saturating_duration_since(self.last_use),
+            },
+            config,
+        );
+        let last = std::mem::replace(&mut self.last, reasons);
+        let reasons = reasons
+            .iter()
+            .filter(|r| !needs_second_look(*r) || last.contains(*r))
+            .collect();
+        // Only a change: settling again could announce a return that has its
+        // own rules, such as the silent one after a dictation.
+        if controller.auto_pauses() != reasons {
+            controller.set_auto_pauses(reasons, host);
+        }
+
+        let only_the_mic = controller.state()
+            == StandbyState::Paused([PauseReason::MicError].into_iter().collect());
+        if only_the_mic && self.mic.retry_at.is_some_and(|at| now >= at) {
+            self.mic.retry_at = None;
+            controller.retry_microphone(host);
+            if controller.microphone_failed() {
+                report = self.mic.failed(why_not_open(host), now).or(report);
+            }
+        }
+
+        let retry_in = self
+            .mic
+            .retry_at
+            .map(|at| at.saturating_duration_since(now))
+            // Due, but something else pauses standby as well.
+            .filter(|wait| !wait.is_zero());
+        let usual = if asleep { WAKE_DELAY } else { TICK };
+        Next {
+            wait: retry_in.map_or(usual, |wait| wait.min(usual)),
+            report,
+        }
+    }
+}
+
+/// These can flicker, so they count from the second look in a row. They are
+/// over with the first look that does not see them.
+fn needs_second_look(reason: PauseReason) -> bool {
+    matches!(
+        reason,
+        PauseReason::Battery | PauseReason::Locked | PauseReason::MicBusy | PauseReason::Fullscreen
+    )
+}
+
+fn why_not_open(host: &mut (impl StandbyHost + ?Sized)) -> StandbyMicrophone {
+    match host.microphone() {
+        Some(StandbyMicrophone::Blocked) => StandbyMicrophone::Blocked,
+        _ => StandbyMicrophone::Failed,
+    }
+}
+
+/// The supervisor's thread, until standby ends.
+fn run_supervisor(slot: &Slot, run: u64, probe: &mut impl Probe, stopped: &mpsc::Receiver<()>) {
+    loop {
+        let config = probe.config();
+        let seen = look(probe, &config);
+        let Some(next) = slot.supervise(run, &seen, &config, probe.now()) else {
+            return;
+        };
+        if let Some(microphone) = next.report {
+            probe.report(microphone);
+        }
+        if stopped.recv_timeout(next.wait) != Err(RecvTimeoutError::Timeout) {
+            return;
+        }
+    }
+}
+
+/// The real [`Probe`]. Made on the supervisor's thread, for COM.
+struct AppProbe {
+    app: AppHandle,
+    sessions: CaptureSessions,
+    /// The check for other recording programs failed, and the log says so.
+    mic_check_failed: bool,
+}
+
+impl Probe for AppProbe {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wall(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
+    fn config(&self) -> Arc<Config> {
+        voice_rules_file::config(&self.app)
+    }
+
+    fn on_battery(&mut self) -> bool {
+        computer::on_battery()
+    }
+
+    fn locked(&mut self) -> bool {
+        computer::locked()
+    }
+
+    fn mic_busy(&mut self) -> bool {
+        match self.sessions.list() {
+            Ok(sessions) => mic_is_busy(&sessions, std::process::id()),
+            Err(code) => {
+                if !std::mem::replace(&mut self.mic_check_failed, true) {
+                    standby_log("mic_busy_check_failed", &[("code", u64::from(code))]);
+                }
+                false
+            }
+        }
+    }
+
+    fn fullscreen(&mut self) -> bool {
+        computer::fullscreen()
+    }
+
+    fn report(&mut self, microphone: StandbyMicrophone) {
+        self.app
+            .state::<Arc<AudioRecordingManager>>()
+            .report_standby_microphone(microphone);
+    }
+}
+
+/// Questions to Windows. A question that fails is a "no", so standby goes on.
+#[cfg(target_os = "windows")]
+mod computer {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows::Win32::System::RemoteDesktop::{
+        WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+        WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+    };
+    use windows::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+
+    pub(super) fn on_battery() -> bool {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        // 0: unplugged, 1: plugged in, 255: unknown.
+        unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 0
+    }
+
+    pub(super) fn locked() -> bool {
+        let mut info = PWSTR::null();
+        let mut bytes = 0u32;
+        let asked = unsafe {
+            WTSQuerySessionInformationW(
+                None,
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut info,
+                &mut bytes,
+            )
+        };
+        if asked.is_err() || info.is_null() {
+            return false;
+        }
+        // SAFETY: Windows filled `info` with `bytes` bytes, and the level says
+        // which part of the union they are.
+        unsafe {
+            let locked = bytes as usize >= size_of::<WTSINFOEXW>() && {
+                let info = info.0.cast::<WTSINFOEXW>().read_unaligned();
+                info.Level == 1
+                    && info.Data.WTSInfoExLevel1.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK
+            };
+            WTSFreeMemory(info.0.cast());
+            locked
+        }
+    }
+
+    pub(super) fn fullscreen() -> bool {
+        unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| {
+            state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
+        })
+    }
+}
+
+/// Not asked outside Windows yet.
+#[cfg(not(target_os = "windows"))]
+mod computer {
+    pub(super) fn on_battery() -> bool {
+        false
+    }
+
+    pub(super) fn locked() -> bool {
+        false
+    }
+
+    pub(super) fn fullscreen() -> bool {
+        false
+    }
+}
+
+/// Starts the thread of [`run_supervisor`]. Only [`ready`] does. A crash turns
+/// standby off: an open microphone that nobody looks after must not happen.
+fn spawn_supervisor(app: &AppHandle, run: u64, stopped: mpsc::Receiver<()>) -> bool {
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("standby-supervisor".into())
+        .spawn(move || {
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                let mut probe = AppProbe {
+                    app,
+                    sessions: CaptureSessions::new(),
+                    mic_check_failed: false,
+                };
+                run_supervisor(&STANDBY, run, &mut probe, &stopped);
+            }));
+            if ended.is_err() {
+                standby_log("supervisor_crashed", &[]);
+                STANDBY.with_run(run, |controller, host| controller.disable(host));
+            }
+        })
+        .is_ok()
 }
 
 // ---- which speech is transcribed
@@ -1531,6 +2049,10 @@ impl StandbyHost for AppHost {
         self.recorder().is_recording()
     }
 
+    fn microphone(&mut self) -> Option<StandbyMicrophone> {
+        self.recorder().standby_microphone()
+    }
+
     fn play(&mut self, sound: StandbySound) {
         jarvis_exec::system_beep(match sound {
             StandbySound::On => Beep::StandbyOn,
@@ -1624,6 +2146,7 @@ impl WorkerHost for AppWorker {
     }
 
     fn start_session(&mut self) {
+        STANDBY.used(self.run, Instant::now());
         if let Some(coordinator) = self.app.try_state::<TranscriptionCoordinator>() {
             coordinator.notify_voice_start();
         }
@@ -1636,6 +2159,7 @@ impl WorkerHost for AppWorker {
     }
 
     fn run(&mut self, action: Action, onset: Option<u64>) {
+        STANDBY.used(self.run, Instant::now());
         let app = self.app.clone();
         // Input hops to the main thread; the worker does not wait for it.
         let spawned = std::thread::Builder::new()
@@ -1780,13 +2304,22 @@ pub(crate) fn ready(app: &AppHandle, busy: bool) {
     let loaded = host.model().is_model_loaded();
     controller.enable(&mut host, loaded);
     // If it refused, dropping the host ends the worker.
-    if controller.state() != StandbyState::Off {
-        *slot = Some(Running {
-            run,
-            controller,
-            host: Box::new(host),
-        });
+    if controller.state() == StandbyState::Off {
+        return;
     }
+    let (supervisor, stopped) = Supervisor::new(Instant::now());
+    // Its first look waits for the lock this thread holds.
+    if !spawn_supervisor(app, run, stopped) {
+        standby_log("refused reason=no_supervisor", &[]);
+        controller.disable(&mut host);
+        return;
+    }
+    *slot = Some(Running {
+        run,
+        controller,
+        host: Box::new(host),
+        supervisor,
+    });
 }
 
 /// The worker's thread. However it ends, standby ends with it: an open
@@ -1859,6 +2392,7 @@ mod tests {
         pending: bool,
         /// The indicator went away after it showed.
         vanished: bool,
+        mic: Option<StandbyMicrophone>,
         told: Vec<Presence>,
         released: Vec<bool>,
         calls: Vec<&'static str>,
@@ -1906,6 +2440,9 @@ mod tests {
         }
         fn recording_has_microphone(&mut self) -> bool {
             self.taken
+        }
+        fn microphone(&mut self) -> Option<StandbyMicrophone> {
+            self.mic
         }
         fn stop_listening(&mut self) {
             self.calls.push("close");
@@ -2192,6 +2729,7 @@ mod tests {
                 shows: false,
                 open: Arc::clone(&open),
             }),
+            supervisor: Supervisor::new(Instant::now()).0,
         }))));
         // This main thread gets to a request only once standby's lock is free,
         // so waiting for it with the lock held would never end.
@@ -2496,6 +3034,9 @@ mod tests {
         fn recording_has_microphone(&mut self) -> bool {
             self.get().recording_has_microphone()
         }
+        fn microphone(&mut self) -> Option<StandbyMicrophone> {
+            self.get().microphone()
+        }
         fn play(&mut self, sound: StandbySound) {
             self.get().play(sound);
         }
@@ -2515,6 +3056,7 @@ mod tests {
             run: 1,
             controller,
             host: Box::new(host.clone()),
+            supervisor: Supervisor::new(Instant::now()).0,
         };
         (Slot(Mutex::new(Some(running))), host)
     }
@@ -2671,6 +3213,650 @@ mod tests {
         assert!(d.tick(t(200)));
         assert!(!d.tick(t(100)));
         assert!(!d.tick(t(105)));
+    }
+
+    const ON: StandbySound = StandbySound::On;
+    const OFF: StandbySound = StandbySound::Off;
+
+    /// The supervisor of a standby that listens, with a computer to change
+    /// between its ticks.
+    struct Watched {
+        c: StandbyController,
+        host: FakeHost,
+        supervisor: Supervisor,
+        now: Instant,
+        config: Config,
+        seen: Seen,
+        wait: Duration,
+    }
+
+    impl Watched {
+        /// Two ticks in, with nothing wrong.
+        fn new() -> Self {
+            let (c, mut host) = listening();
+            host.mic = Some(StandbyMicrophone::Works);
+            let now = Instant::now();
+            let mut w = Self {
+                c,
+                host,
+                supervisor: Supervisor::new(now).0,
+                now,
+                config: Config {
+                    standby_pause_on_battery: true,
+                    ..Config::default()
+                },
+                seen: Seen {
+                    wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000),
+                    on_battery: false,
+                    locked: false,
+                    mic_busy: false,
+                    fullscreen: false,
+                },
+                wait: Duration::ZERO,
+            };
+            assert_eq!(w.tick(), None);
+            assert_eq!(w.tick(), None);
+            assert!(w.host.calls.is_empty() && w.host.sounds.is_empty());
+            w
+        }
+
+        /// The next tick, when the last one asked for it. Returns its report.
+        fn tick(&mut self) -> Option<StandbyMicrophone> {
+            self.now += self.wait;
+            self.seen.wall += self.wait;
+            let next = self.supervisor.tick(
+                &self.seen,
+                &self.config,
+                self.now,
+                &mut self.c,
+                &mut self.host,
+            );
+            assert!(next.wait > Duration::ZERO && next.wait <= TICK);
+            self.wait = next.wait;
+            next.report
+        }
+
+        fn ticks_for(&mut self, seconds: u64) -> Vec<StandbyMicrophone> {
+            let end = self.now + Duration::from_secs(seconds);
+            let mut reports = Vec::new();
+            while self.now + self.wait <= end {
+                reports.extend(self.tick());
+            }
+            reports
+        }
+
+        /// Ticks until the microphone is opened again; returns how long after
+        /// `since` that was, in seconds.
+        fn until_retry(&mut self, since: Instant) -> u64 {
+            self.host.calls.clear();
+            while !self.host.calls.contains(&"open") {
+                assert_eq!(self.host.sounds(), [], "a retry is silent");
+                self.tick();
+            }
+            (self.now - since).as_secs()
+        }
+
+        fn change(&mut self, reason: PauseReason, on: bool) {
+            *match reason {
+                Battery => &mut self.seen.on_battery,
+                Locked => &mut self.seen.locked,
+                MicBusy => &mut self.seen.mic_busy,
+                Fullscreen => &mut self.seen.fullscreen,
+                _ => panic!("not something the computer says"),
+            } = on;
+        }
+    }
+
+    const LOOKED_AT: [PauseReason; 4] = [Battery, Locked, MicBusy, Fullscreen];
+
+    #[test]
+    fn the_supervisor_pauses_from_the_second_look_and_resumes_with_the_first() {
+        for reason in LOOKED_AT {
+            let mut w = Watched::new();
+            w.change(reason, true);
+            w.tick();
+            assert_eq!(w.c.state(), StandbyState::Standby, "{reason:?}: one look");
+            w.tick();
+            assert_eq!(w.c.state(), paused(&[reason]));
+            assert!(!w.host.open && !w.host.shown);
+            assert_eq!(w.host.told, [Presence::Paused]);
+            w.ticks_for(600);
+            assert_eq!(w.host.calls, ["close", "hide"], "{reason:?}: once");
+            assert!(w.host.sounds.is_empty(), "{reason:?}: silent");
+            assert_eq!(w.host.log, [reason.code()]);
+
+            w.change(reason, false);
+            w.tick();
+            assert!(w.host.open && w.host.shown);
+            w.ticks_for(60);
+            assert_eq!(w.host.sounds(), [ON], "{reason:?}: once");
+            assert_eq!(w.host.told, [Presence::Paused, Presence::On]);
+        }
+    }
+
+    #[test]
+    fn a_reason_that_flickers_changes_nothing() {
+        for reason in LOOKED_AT {
+            let mut w = Watched::new();
+            for i in 0..20 {
+                w.change(reason, i % 2 == 0);
+                w.tick();
+            }
+            assert!(w.host.calls.is_empty() && w.host.sounds.is_empty());
+        }
+    }
+
+    #[test]
+    fn what_is_already_so_when_standby_starts_counts_at_once() {
+        let mut w = Watched::new();
+        w.supervisor = Supervisor::new(w.now).0;
+        w.change(Locked, true);
+        w.tick();
+        assert_eq!(w.c.state(), paused(&[Locked]));
+    }
+
+    /// Answers every question with yes, and notes what was asked.
+    struct YesProbe {
+        config: Config,
+        asked: Vec<&'static str>,
+        reports: Vec<StandbyMicrophone>,
+        /// Runs while the supervisor asks.
+        meanwhile: Box<dyn FnMut()>,
+    }
+
+    impl YesProbe {
+        fn new(config: Config) -> Self {
+            Self {
+                config,
+                asked: Vec::new(),
+                reports: Vec::new(),
+                meanwhile: Box::new(|| ()),
+            }
+        }
+
+        fn yes(&mut self, question: &'static str) -> bool {
+            self.asked.push(question);
+            (self.meanwhile)();
+            true
+        }
+    }
+
+    impl Probe for YesProbe {
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+        fn wall(&self) -> SystemTime {
+            SystemTime::UNIX_EPOCH
+        }
+        fn config(&self) -> Arc<Config> {
+            Arc::new(self.config.clone())
+        }
+        fn on_battery(&mut self) -> bool {
+            self.yes("battery")
+        }
+        fn locked(&mut self) -> bool {
+            self.yes("locked")
+        }
+        fn mic_busy(&mut self) -> bool {
+            self.yes("mic_busy")
+        }
+        fn fullscreen(&mut self) -> bool {
+            self.yes("fullscreen")
+        }
+        fn report(&mut self, microphone: StandbyMicrophone) {
+            self.reports.push(microphone);
+        }
+    }
+
+    #[test]
+    fn the_settings_decide_what_is_even_asked() {
+        for bits in 0u32..8 {
+            let on = |i: u32| bits & (1 << i) != 0;
+            let config = Config {
+                standby_pause_on_battery: on(0),
+                standby_pause_when_mic_busy: on(1),
+                standby_pause_fullscreen: on(2),
+                ..Config::default()
+            };
+            let mut probe = YesProbe::new(config.clone());
+            let seen = look(&mut probe, &config);
+            assert_eq!(
+                (seen.on_battery, seen.mic_busy, seen.fullscreen),
+                (on(0), on(1), on(2))
+            );
+            assert!(seen.locked, "always");
+            assert_eq!(probe.asked.len(), 1 + bits.count_ones() as usize);
+        }
+    }
+
+    #[test]
+    fn the_users_pause_survives_everything_automatic() {
+        for manual in [Voice, Tray] {
+            let mut w = Watched::new();
+            w.c.pause(manual, &mut w.host);
+            assert_eq!(w.host.sounds(), [OFF]);
+            for reason in LOOKED_AT {
+                w.change(reason, true);
+                w.ticks_for(20);
+                assert_eq!(w.c.state(), paused(&[manual, reason]));
+                w.change(reason, false);
+                w.ticks_for(20);
+                assert_eq!(w.c.state(), paused(&[manual]), "{reason:?} ended");
+            }
+            // A sleep, and the timeout.
+            w.seen.wall += Duration::from_secs(3600);
+            w.ticks_for(20);
+            assert_eq!(w.c.state(), paused(&[manual]));
+            w.config.standby_max_hours = 1;
+            w.ticks_for(3700);
+            assert_eq!(w.c.state(), paused(&[manual, Timeout]));
+            w.config.standby_max_hours = 0;
+            w.ticks_for(20);
+            // A dictation in between, and a microphone that comes and goes.
+            w.c.recording_started(Owner::Recording, &mut w.host);
+            w.ticks_for(20);
+            w.c.coordinator_idle(&mut w.host);
+            for mic in [StandbyMicrophone::Failed, StandbyMicrophone::Works] {
+                w.host.mic = Some(mic);
+                w.ticks_for(700);
+            }
+            assert_eq!(w.c.state(), paused(&[manual]));
+            assert!(!w.host.open && w.host.sounds.is_empty());
+
+            w.c.resume(&mut w.host);
+            assert_eq!(w.c.state(), StandbyState::Standby);
+            assert_eq!(w.host.sounds(), [ON]);
+        }
+    }
+
+    #[test]
+    fn a_dead_microphone_is_opened_again_after_2_5_and_30_s_then_every_5_minutes() {
+        let mut w = Watched::new();
+        w.host.mic = Some(StandbyMicrophone::Failed);
+        w.host.no_microphone = true;
+        assert_eq!(w.tick(), None, "not worth a notice yet");
+        assert_eq!(w.c.state(), paused(&[MicError]));
+        assert_eq!(w.host.sounds(), [OFF]);
+        let mut failed = w.now;
+        for (n, seconds) in [2, 5, 30].into_iter().enumerate() {
+            assert_eq!(w.until_retry(failed), seconds);
+            assert_eq!(w.supervisor.mic.notice_up, n == 2, "after the third");
+            failed = w.now;
+        }
+        for _ in 0..5 {
+            assert_eq!(w.until_retry(failed), 300);
+            failed = w.now;
+        }
+        assert_eq!(w.ticks_for(3600), [], "one notice only");
+        assert_eq!(w.host.sounds(), [], "one tone only");
+
+        // Plugged in again: back by itself, and the notice goes.
+        w.host.no_microphone = false;
+        w.host.mic = Some(StandbyMicrophone::Works);
+        assert_eq!(w.ticks_for(310), [StandbyMicrophone::Works]);
+        assert_eq!(w.c.state(), StandbyState::Standby);
+        assert_eq!(w.host.sounds(), [ON]);
+        assert_eq!(w.ticks_for(600), []);
+        assert_eq!(w.host.sounds(), []);
+        assert_eq!(w.supervisor.mic.failures, 0);
+    }
+
+    #[test]
+    fn three_failed_tries_give_one_notice() {
+        let mut w = Watched::new();
+        w.host.mic = Some(StandbyMicrophone::Failed);
+        w.host.no_microphone = true;
+        assert_eq!(w.ticks_for(3600), [StandbyMicrophone::Failed]);
+    }
+
+    #[test]
+    fn a_short_failure_needs_no_notice() {
+        let mut w = Watched::new();
+        w.host.mic = Some(StandbyMicrophone::Failed);
+        w.tick();
+        assert!(!w.host.open);
+        w.host.mic = Some(StandbyMicrophone::Works);
+        assert_eq!(w.ticks_for(120), []);
+        assert!(w.host.open);
+        assert_eq!(w.host.sounds(), [OFF, ON]);
+    }
+
+    #[test]
+    fn a_microphone_that_opens_and_dies_again_counts_on() {
+        let mut w = Watched::new();
+        // It opens each time, and is dead at the next look.
+        w.host.mic = Some(StandbyMicrophone::Failed);
+        assert_eq!(w.ticks_for(1800), [StandbyMicrophone::Failed]);
+        assert_eq!(w.host.sounds(), [OFF]);
+    }
+
+    #[test]
+    fn a_blocked_microphone_is_reported_once_and_not_tried_again_soon() {
+        let mut w = Watched::new();
+        w.host.no_microphone = true;
+        w.host.mic = Some(StandbyMicrophone::Blocked);
+        assert_eq!(w.tick(), Some(StandbyMicrophone::Blocked));
+        assert_eq!(w.host.sounds(), [OFF]);
+        let failed = w.now;
+        assert_eq!(w.until_retry(failed), 300);
+        assert_eq!(w.ticks_for(3600), []);
+        assert_eq!(w.host.sounds(), []);
+        // The user resumes: that is announced, and reported again.
+        w.supervisor.resumed(w.now);
+        w.c.resume(&mut w.host);
+        assert_eq!(w.host.sounds(), [OFF]);
+        assert_eq!(w.tick(), Some(StandbyMicrophone::Blocked));
+        assert_eq!(w.ticks_for(3600), []);
+    }
+
+    #[test]
+    fn a_standby_that_could_not_open_the_microphone_at_first_tries_again() {
+        let mut w = Watched::new();
+        let mut host = FakeHost {
+            no_microphone: true,
+            ..FakeHost::default()
+        };
+        w.c = StandbyController::new();
+        w.c.enable(&mut host, true);
+        assert_eq!(host.sounds(), [OFF]);
+        w.host = host;
+        w.supervisor = Supervisor::new(w.now).0;
+        assert_eq!(w.tick(), None);
+        let failed = w.now;
+        assert_eq!(w.until_retry(failed), 2);
+    }
+
+    #[test]
+    fn digital_silence_since_the_start_is_a_blocked_microphone() {
+        let mut w = Watched::new();
+        w.supervisor = Supervisor::new(w.now).0;
+        w.host.mic = Some(StandbyMicrophone::Silent);
+        assert_eq!(w.ticks_for(60), []);
+        assert!(w.host.open, "it gets a minute");
+        assert_eq!(w.ticks_for(10), [StandbyMicrophone::Silent]);
+        assert_eq!(w.c.state(), paused(&[MicError]));
+        assert_eq!(w.host.sounds(), [OFF]);
+        // Each later try listens for 10 s only, and says nothing.
+        let failed = w.now;
+        assert!((290..=300).contains(&w.until_retry(failed)));
+        let opened = w.now;
+        while w.host.open {
+            w.tick();
+        }
+        assert!((w.now - opened).as_secs() <= 15);
+        assert_eq!(w.ticks_for(3600), []);
+        assert_eq!(w.host.sounds(), []);
+        // Unblocked.
+        w.host.mic = Some(StandbyMicrophone::Works);
+        assert_eq!(w.ticks_for(310), [StandbyMicrophone::Works]);
+        assert_eq!(w.host.sounds(), [ON]);
+    }
+
+    #[test]
+    fn a_quiet_room_is_not_a_blocked_microphone() {
+        // Noise suppression can deliver zeros for hours between two words.
+        let mut w = Watched::new();
+        w.host.mic = Some(StandbyMicrophone::Silent);
+        assert_eq!(w.ticks_for(7200), []);
+        // Nor after a pause and the user's resume.
+        w.c.pause(Tray, &mut w.host);
+        w.supervisor.resumed(w.now);
+        w.c.resume(&mut w.host);
+        assert_eq!(w.ticks_for(7200), []);
+        assert!(w.host.open);
+    }
+
+    #[test]
+    fn a_retry_is_silent_also_when_it_waits_for_the_indicator() {
+        let mut w = Watched::new();
+        w.host.mic = Some(StandbyMicrophone::Failed);
+        w.host.no_microphone = true;
+        w.tick();
+        w.host.sounds();
+        w.host.pending = true;
+        w.tick();
+        assert!(w.c.waiting.is_some());
+        w.host.pending = false;
+        w.c.coordinator_idle(&mut w.host);
+        assert_eq!(w.c.state(), paused(&[MicError]));
+        assert_eq!(w.host.sounds(), []);
+        assert_eq!(w.supervisor.mic.failures, 1);
+        w.tick();
+        assert_eq!(w.supervisor.mic.failures, 2);
+    }
+
+    #[test]
+    fn a_failed_microphone_waits_until_nothing_else_pauses() {
+        let mut w = Watched::new();
+        w.host.mic = Some(StandbyMicrophone::Failed);
+        w.tick();
+        w.change(Locked, true);
+        w.host.calls.clear();
+        // Due while locked; `tick` checks that it does not spin.
+        w.supervisor.last.insert(Locked);
+        w.ticks_for(60);
+        assert_eq!(w.c.state(), paused(&[Locked, MicError]));
+        assert!(w.host.calls.is_empty());
+        w.host.mic = Some(StandbyMicrophone::Works);
+        w.change(Locked, false);
+        w.ticks_for(10);
+        assert_eq!(w.c.state(), StandbyState::Standby);
+    }
+
+    #[test]
+    fn after_a_sleep_the_stream_is_rebuilt_three_seconds_later() {
+        let mut w = Watched::new();
+        w.seen.wall += Duration::from_secs(8 * 3600);
+        // The sleep broke the stream. That is no microphone error.
+        w.host.mic = Some(StandbyMicrophone::Failed);
+        assert_eq!(w.tick(), None);
+        assert_eq!(w.c.state(), paused(&[Asleep]));
+        assert_eq!(w.host.calls, ["close", "hide"]);
+        assert_eq!(w.wait, Duration::from_secs(3));
+        w.host.mic = Some(StandbyMicrophone::Works);
+        w.tick();
+        assert_eq!(w.c.state(), StandbyState::Standby);
+        assert_eq!(w.host.calls, ["close", "hide", "show", "open"]);
+        assert_eq!(w.host.sounds(), [ON]);
+        assert_eq!(w.host.released, [true]);
+    }
+
+    #[test]
+    fn nothing_automatic_happens_during_a_dictation() {
+        for owner in [Owner::Recording, Owner::Session] {
+            for reason in LOOKED_AT {
+                let mut w = Watched::new();
+                w.c.recording_started(owner, &mut w.host);
+                w.host.calls.clear();
+                let busy = w.c.state();
+                // It comes and goes: as if it had never been.
+                w.change(reason, true);
+                w.ticks_for(60);
+                assert_eq!(w.c.state(), busy);
+                w.change(reason, false);
+                w.tick();
+                assert!(w.host.calls.is_empty() && w.host.told.is_empty());
+                // It stays: the pause begins when the dictation is over.
+                w.change(reason, true);
+                w.host.mic = Some(StandbyMicrophone::Failed);
+                w.ticks_for(60);
+                assert_eq!(w.c.state(), busy);
+                assert!(w.host.told.is_empty());
+                w.c.coordinator_idle(&mut w.host);
+                assert_eq!(w.c.state(), paused(&[reason]));
+                assert_eq!(w.host.told, [Presence::Paused]);
+                assert!(w.host.calls.is_empty() && w.host.sounds.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn the_tray_item_does_what_it_shows_during_a_dictation() {
+        let mut w = Watched::new();
+        w.c.recording_started(Owner::Recording, &mut w.host);
+        w.change(Battery, true);
+        w.ticks_for(20);
+        // It still shows "on", so the click pauses.
+        w.c.toggle(&mut w.host);
+        assert_eq!(w.host.told, [Presence::Paused]);
+        w.change(Battery, false);
+        w.ticks_for(20);
+        w.c.coordinator_idle(&mut w.host);
+        assert_eq!(w.c.state(), paused(&[Tray]));
+
+        // Already paused before the dictation: it goes on showing that.
+        let mut w = Watched::new();
+        w.change(Battery, true);
+        w.ticks_for(20);
+        w.c.recording_started(Owner::Recording, &mut w.host);
+        w.c.coordinator_idle(&mut w.host);
+        assert_eq!(w.host.told, [Presence::Paused]);
+    }
+
+    #[test]
+    fn a_tick_does_not_announce_the_return_after_a_dictation() {
+        let mut w = Watched::new();
+        w.c.recording_started(Owner::Recording, &mut w.host);
+        w.host.pending = true;
+        w.c.coordinator_idle(&mut w.host);
+        w.ticks_for(10);
+        w.host.pending = false;
+        w.c.coordinator_idle(&mut w.host);
+        assert!(w.host.open && w.host.sounds.is_empty());
+    }
+
+    #[test]
+    fn hours_without_use_pause_standby_until_the_user_resumes() {
+        let mut w = Watched::new();
+        assert_eq!(w.ticks_for(100_000), [], "off by default");
+        assert!(w.host.open);
+        w.supervisor.last_use = w.now;
+        w.config.standby_max_hours = 1;
+        w.ticks_for(3590);
+        assert!(w.host.open);
+        w.ticks_for(10);
+        assert_eq!(w.c.state(), paused(&[Timeout]));
+        assert!(w.host.sounds.is_empty());
+        w.ticks_for(60);
+        assert!(!w.host.open);
+        // The clock starts over, so it does not pause again at once.
+        w.supervisor.resumed(w.now);
+        w.c.toggle(&mut w.host);
+        assert_eq!(w.host.sounds(), [ON]);
+        w.ticks_for(3590);
+        assert!(w.host.open);
+        w.ticks_for(10);
+        assert_eq!(w.c.state(), paused(&[Timeout]));
+    }
+
+    #[test]
+    fn clicks_and_wakes_restart_the_clock() {
+        let (slot, _) = running();
+        let long_ago = |slot: &Slot| {
+            let now = Instant::now();
+            let mut slot = slot.lock();
+            let supervisor = &mut slot.as_mut().unwrap().supervisor;
+            supervisor.last_use = now - Duration::from_secs(60);
+            supervisor.mic.failures = 4;
+            supervisor.last_use
+        };
+        let last_use = |slot: &Slot| slot.lock().as_ref().unwrap().supervisor.last_use;
+
+        let before = long_ago(&slot);
+        slot.used(99, Instant::now());
+        assert_eq!(last_use(&slot), before, "another run");
+        slot.used(1, Instant::now());
+        assert!(last_use(&slot) > before);
+
+        let before = long_ago(&slot);
+        assert!(slot.toggle());
+        assert_eq!(last_use(&slot), before, "a pause does not");
+        assert!(slot.toggle());
+        assert!(last_use(&slot) > before);
+        assert_eq!(slot.lock().as_ref().unwrap().supervisor.mic.failures, 0);
+    }
+
+    #[test]
+    fn the_supervisor_ends_with_standby() {
+        // Off: one look, and it is done.
+        let mut probe = YesProbe::new(Config::default());
+        let (_open, stopped) = mpsc::channel();
+        run_supervisor(&Slot(Mutex::new(None)), 1, &mut probe, &stopped);
+        assert_eq!(probe.asked.len(), 3);
+        // Another run has taken over.
+        let (slot, host) = running();
+        run_supervisor(&slot, 99, &mut probe, &stopped);
+        assert!(host.get().calls.is_empty());
+
+        // Turned off while it waits for its next look.
+        let (slot, host) = running();
+        let (supervisor, stopped) = Supervisor::new(Instant::now());
+        slot.lock().as_mut().unwrap().supervisor = supervisor;
+        let slot = Arc::new(slot);
+        let its_slot = Arc::clone(&slot);
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut probe = YesProbe::new(Config::default());
+            run_supervisor(&its_slot, 1, &mut probe, &stopped);
+            done.send(()).unwrap();
+        });
+        let began = Instant::now();
+        while host.get().open {
+            assert!(began.elapsed() < Duration::from_secs(5), "never paused");
+            std::thread::yield_now();
+        }
+        assert!(ended.try_recv().is_err(), "it goes on while paused");
+        slot.with(|c, host| c.disable(host));
+        // Well before the tick it waits for.
+        assert_eq!(ended.recv_timeout(TICK / 2), Ok(()));
+    }
+
+    #[test]
+    fn the_computer_is_asked_without_the_lock() {
+        let (slot, _) = running();
+        let slot = Arc::new(slot);
+        let its_slot = Arc::clone(&slot);
+        let mut probe = YesProbe::new(Config {
+            standby_pause_on_battery: true,
+            ..Config::default()
+        });
+        probe.meanwhile = Box::new(move || assert!(its_slot.0.try_lock().is_ok()));
+        // Its sender is gone, so it ends after the first look.
+        let (_, stopped) = mpsc::channel();
+        run_supervisor(&slot, 1, &mut probe, &stopped);
+        assert_eq!(probe.asked, ["battery", "locked", "mic_busy", "fullscreen"]);
+        slot.with(|c, _| assert_eq!(c.state(), paused(&[Battery, Locked, MicBusy, Fullscreen])));
+    }
+
+    /// Codes are `&'static str`, so this only shows that none is new.
+    #[test]
+    fn the_supervisor_logs_codes_only() {
+        let mut w = Watched::new();
+        w.config.standby_max_hours = 1;
+        for reason in LOOKED_AT {
+            w.change(reason, true);
+            w.ticks_for(20);
+            w.change(reason, false);
+            w.ticks_for(20);
+        }
+        w.ticks_for(4000);
+        w.supervisor.resumed(w.now);
+        w.c.resume(&mut w.host);
+        w.seen.wall += Duration::from_secs(60);
+        w.ticks_for(20);
+        w.host.mic = Some(StandbyMicrophone::Failed);
+        w.ticks_for(600);
+        let mut lines = w.host.log.clone();
+        lines.sort_unstable();
+        lines.dedup();
+        let mut want: Vec<_> = [
+            Battery, Locked, Asleep, MicBusy, Fullscreen, MicError, Timeout,
+        ]
+        .map(PauseReason::code)
+        .into();
+        want.push("state=standby");
+        want.sort_unstable();
+        assert_eq!(lines, want);
     }
 
     // ---- the gate
