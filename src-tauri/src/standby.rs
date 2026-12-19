@@ -200,6 +200,7 @@ pub(crate) struct PauseInputs {
 
 /// The automatic reasons to pause right now. Some only count when the rules
 /// file asks for them.
+#[allow(dead_code)] // the supervisor, batch 3
 pub(crate) fn pause_reasons(inputs: &PauseInputs, config: &Config) -> PauseSet {
     let max_idle = Duration::from_secs(u64::from(config.standby_max_hours) * 3600);
     [
@@ -242,6 +243,7 @@ pub(crate) struct SleepDetector {
 
 impl SleepDetector {
     /// True from the first tick after a sleep until `WAKE_DELAY` later.
+    #[allow(dead_code)] // the supervisor, batch 3
     pub(crate) fn tick(&mut self, now: SystemTime) -> bool {
         match self
             .last_tick
@@ -544,6 +546,7 @@ impl StandbyController {
     }
 
     /// The supervisor's current reasons. The user's own pauses stay.
+    #[allow(dead_code)] // the supervisor, batch 3
     pub(crate) fn set_auto_pauses(
         &mut self,
         reasons: PauseSet,
@@ -846,6 +849,7 @@ pub(crate) fn segmenter_config(config: &Config) -> SegmenterConfig {
 pub(crate) trait WakeGate: Send {
     /// Every VAD-kept frame (16 kHz mono), on the sink's delivery thread.
     /// Must be cheap and never block. Stage A ignores it.
+    #[allow(dead_code)] // for a keyword spotter, stage B
     fn feed(&mut self, frame: &[f32]) {
         let _ = frame;
     }
@@ -853,6 +857,7 @@ pub(crate) trait WakeGate: Send {
     fn gate(&mut self, segment: &SegmentInfo, now: Instant) -> Gate;
     /// Standby (re)started or was taken over: forget the audio heard so far.
     /// Cost limits stay, or every dictation would clear them.
+    #[allow(dead_code)] // for a keyword spotter, stage B
     fn reset(&mut self);
 }
 
@@ -894,6 +899,7 @@ pub(crate) enum Gate {
     /// Run the ASR and [`act_on`] its text.
     Transcribe,
     /// The gate itself is sure: act without the ASR (Stage B).
+    #[allow(dead_code)] // for a keyword spotter, stage B
     Heard(StandbyParse),
 }
 
@@ -1666,12 +1672,49 @@ fn is_enabled(app: &AppHandle) -> bool {
     get_settings(app).standby_enabled
 }
 
+/// What starting Handy does about standby: nothing, unless `enabled`.
+fn at_boot(enabled: bool, start: impl FnOnce()) {
+    if enabled {
+        start();
+    }
+}
+
+/// Handy starts. The setting is read here and by the tray's "Standby" item. It
+/// can only change in the settings file, which Handy must be closed for.
+pub(crate) fn start_at_boot(app: &AppHandle) {
+    at_boot(is_enabled(app), || start(app));
+}
+
+/// How long quitting waits for standby to close the microphone.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// Runs `stop` on its own thread and waits for it, but no longer than `limit`.
+/// Returns whether it finished.
+fn stop_within(limit: Duration, stop: impl FnOnce() + Send + 'static) -> bool {
+    let (done, stopped) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("standby-stop".into())
+        .spawn(move || {
+            stop();
+            let _ = done.send(());
+        });
+    spawned.is_ok() && stopped.recv_timeout(limit).is_ok()
+}
+
+/// Handy quits: closes the microphone. One that hangs while it opens must not
+/// keep Handy from quitting; it closes with the process.
+pub(crate) fn stop_at_exit(app: &AppHandle) {
+    if is_enabled(app) && !stop_within(EXIT_WAIT, stop) {
+        standby_log("stop_timed_out", &[]);
+    }
+}
+
 /// [`start`] asked for standby, and [`ready`] has not run yet.
 static STARTING: AtomicBool = AtomicBool::new(false);
 
 /// Turns standby on, if the setting says so: loads the model, then has the
 /// coordinator call [`ready`]. Returns at once.
-pub(crate) fn start(app: &AppHandle) {
+fn start(app: &AppHandle) {
     if !is_enabled(app) {
         return;
     }
@@ -1763,7 +1806,7 @@ fn run_worker(mut host: AppWorker, captures: mpsc::Receiver<Capture>) {
 
 /// Turns standby off now and releases the microphone and the model. Does not
 /// change the setting.
-pub(crate) fn stop() {
+fn stop() {
     STANDBY.with(|controller, host| controller.disable(host));
 }
 
@@ -2494,6 +2537,28 @@ mod tests {
         host.get().lost = true;
         slot.start_result(false, false);
         assert!(host.get().is_listening());
+    }
+
+    #[test]
+    fn standby_starts_at_boot_only_when_enabled() {
+        at_boot(false, || panic!("nothing may start"));
+        let mut asked = 0;
+        at_boot(true, || asked += 1);
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn quitting_closes_the_microphone_and_waits_only_so_long() {
+        let (slot, host) = running();
+        assert!(stop_within(Duration::from_secs(10), move || {
+            slot.with(|c, host| c.disable(host));
+        }));
+        assert!(!host.get().open && host.get().sounds.is_empty());
+
+        let (_hold, never) = mpsc::channel::<()>();
+        assert!(!stop_within(Duration::from_millis(20), move || {
+            let _ = never.recv();
+        }));
     }
 
     #[test]

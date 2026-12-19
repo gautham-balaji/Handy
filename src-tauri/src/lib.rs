@@ -29,7 +29,6 @@ mod session;
 mod settings;
 mod shortcut;
 mod signal_handle;
-#[allow(dead_code)] // wired in batch 2
 mod standby;
 mod system_languages;
 mod transcription_coordinator;
@@ -1149,6 +1148,10 @@ pub fn run(cli_args: CliArgs) {
                 show_main_window(&app_handle);
             }
 
+            // handy-voice: listen for "Hey Jarvis", if `standby_enabled` is on.
+            // Needs the managers, the tray and the overlay window.
+            standby::start_at_boot(&app_handle);
+
             // Handy wasn't running, so no single-instance callback handles this flag; do it here (#2554).
             // Must stay at the end of setup(): recording starts immediately and needs the managers, tray and overlay.
             if cli_args.toggle_transcription {
@@ -1203,8 +1206,6 @@ pub fn run(cli_args: CliArgs) {
     #[cfg(target_os = "macos")]
     apply_startup_activation_policy(&mut app, headless_mode);
 
-    // `app` is only used by the macOS arm.
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     app.run(|app, event| match &event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => {
@@ -1223,6 +1224,8 @@ pub fn run(cli_args: CliArgs) {
             }
             show_main_window(app);
         }
+        // handy-voice: closes standby's microphone.
+        tauri::RunEvent::Exit => standby::stop_at_exit(app),
         // No transcription teardown on exit: transcribe.cpp runs only in the
         // worker process, which exits by itself as soon as this process's end
         // of its stdin closes, even if it is hung. Waiting on an unload here
