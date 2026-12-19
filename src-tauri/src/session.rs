@@ -686,6 +686,7 @@ pub fn stop_if_live(app: &AppHandle) -> bool {
                     onset,
                     speech_start: None,
                     speech_end: None,
+                    cut: None,
                 });
             }
         }

@@ -6,7 +6,7 @@ use handy_recorder::{AudioChunk, Sink};
 use crate::audio_toolkit::{
     audio::AudioVisualiser,
     constants,
-    segmenter::{Segmenter, SegmenterConfig, VadTiming},
+    segmenter::{Cut, Segmenter, SegmenterConfig, VadTiming},
     vad::{frames_for_duration_ms, VadFrame, VoiceActivityDetector, VAD_ONSET_MS},
 };
 
@@ -95,6 +95,9 @@ pub struct Segment {
     /// When its last speech frame arrived, before the pause that cut it
     /// (not the cut itself, which comes a pause later).
     pub speech_end: Option<Instant>,
+    /// Why it ended. `None` when nothing cut it (the words after the last
+    /// pause, handed over at stop).
+    pub cut: Option<Cut>,
 }
 
 /// handy-voice: asked once per utterance, when its first speech arrives. Its
@@ -131,6 +134,8 @@ pub struct CaptureSink {
     heard_sound: bool,
     /// Session mode only: cuts `samples` into utterances while recording.
     segmenting: Option<Segmenting>,
+    /// Standby only: see [`CaptureSink::quiet`].
+    quiet: bool,
 }
 
 /// Spectrum window at 16 kHz: 32 ms, near the overlay's ~30 Hz refresh.
@@ -168,6 +173,7 @@ impl CaptureSink {
             samples: Vec::new(),
             heard_sound: false,
             segmenting: None,
+            quiet: false,
         }
     }
 
@@ -203,6 +209,32 @@ impl CaptureSink {
         self
     }
 
+    /// handy-voice standby: nobody is dictating, so nothing leaves this sink
+    /// but its segments. No spectrum levels, no live audio feed, and no log
+    /// line that would record when someone was talking.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    /// handy-voice: starts a session recording (after `with_segments`) with
+    /// `samples` already heard, so an utterance that straddles the switch from
+    /// standby stays in one piece. They count as speech, and `onset` is the
+    /// probe's answer from when that speech began. The probe is still asked,
+    /// because it also tells the session that speech was heard.
+    pub fn with_seed(mut self, samples: &[f32], onset: Option<u64>) -> Self {
+        for (i, frame) in samples.chunks(self.vad.frame_samples()).enumerate() {
+            self.samples.extend_from_slice(frame);
+            self.segment(true, frame.len());
+            if i == 0 {
+                if let Some(seg) = self.segmenting.as_mut() {
+                    seg.onset = onset;
+                }
+            }
+        }
+        self
+    }
+
     /// The detector, from a sink that never recorded (its start failed).
     pub fn into_vad(self) -> CaptureVad {
         self.vad
@@ -213,7 +245,7 @@ impl CaptureSink {
     pub fn finish(self) -> CapturedAudio {
         // Diagnostic for audio still withheld when capture stopped; it is not
         // conclusive in either direction.
-        if self.policy != VadPolicy::Disabled {
+        if self.policy != VadPolicy::Disabled && !self.quiet {
             if let Some(report) = self.vad.detector.tail_report() {
                 log::debug!(
                     "VAD at stop: withheld tail {} frames (~{}ms, {} voiced), in_speech={}, onset_counter={}, hangover_counter={}",
@@ -235,9 +267,11 @@ impl CaptureSink {
         }
     }
 
-    fn emit(samples: &mut Vec<f32>, on_audio: &AudioFrameCallback, frame: &[f32]) {
+    fn emit(samples: &mut Vec<f32>, on_audio: Option<&AudioFrameCallback>, frame: &[f32]) {
         samples.extend_from_slice(frame);
-        on_audio(frame);
+        if let Some(on_audio) = on_audio {
+            on_audio(frame);
+        }
     }
 
     /// Session mode: tell the segmenter what this frame was and, on a cut,
@@ -264,28 +298,30 @@ impl CaptureSink {
         let speech_start = seg.speech_start.take();
         let speech_end = seg.last_speech.take();
         if !cut.keeps_audio() {
-            log::debug!("Session: dropped a {}-sample blip", samples.len());
+            if !self.quiet {
+                log::debug!("Session: dropped a {}-sample blip", samples.len());
+            }
             return;
         }
         let seq = seg.next_seq;
         seg.next_seq += 1;
-        log::debug!(
-            "Session: segment {} ({} samples, {:?})",
-            seq,
-            samples.len(),
-            cut
-        );
-        if seg
-            .segments
-            .send(Segment {
+        if !self.quiet {
+            log::debug!(
+                "Session: segment {} ({} samples, {:?})",
                 seq,
-                samples,
-                onset,
-                speech_start,
-                speech_end,
-            })
-            .is_err()
-        {
+                samples.len(),
+                cut
+            );
+        }
+        let sent = seg.segments.send(Segment {
+            seq,
+            samples,
+            onset,
+            speech_start,
+            speech_end,
+            cut: Some(cut),
+        });
+        if sent.is_err() && !self.quiet {
             log::warn!("Session: segment {} has no receiver; dropped", seq);
         }
     }
@@ -302,12 +338,15 @@ impl Sink for CaptureSink {
 
         // Mono by construction: the recorder mixes down or picks one channel.
         let real = &chunk.samples[..chunk.valid_frames];
-        if let Some(levels) = self.visualizer.feed(real) {
-            (self.on_levels)(levels);
+        if !self.quiet {
+            if let Some(levels) = self.visualizer.feed(real) {
+                (self.on_levels)(levels);
+            }
         }
+        let on_audio = (!self.quiet).then_some(&self.on_audio);
 
         if self.policy == VadPolicy::Disabled {
-            Self::emit(&mut self.samples, &self.on_audio, real);
+            Self::emit(&mut self.samples, on_audio, real);
             self.segment(true, real.len());
             return;
         }
@@ -321,7 +360,7 @@ impl Sink for CaptureSink {
             .unwrap_or(VadFrame::Speech(chunk.samples))
         {
             VadFrame::Speech(frame) => {
-                Self::emit(&mut self.samples, &self.on_audio, frame);
+                Self::emit(&mut self.samples, on_audio, frame);
                 (true, frame.len())
             }
             VadFrame::Noise => (false, chunk.samples.len()),
