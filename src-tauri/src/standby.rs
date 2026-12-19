@@ -452,10 +452,30 @@ pub(crate) trait WakeGate: Send {
 pub(crate) struct SegmentInfo {
     pub cut: Cut,
     pub samples: usize,
-    /// It continues an utterance that ran past the length cap.
-    pub after_long: bool,
+    /// It is the rest of an utterance that ran past the length cap: the
+    /// answer of [`continues_long_speech`].
+    pub continues_long_speech: bool,
     pub speech_start: Option<Instant>,
     pub speech_end: Option<Instant>,
+}
+
+/// Whether a segment whose speech began at `speech_start` is the rest of the
+/// `previous` one, which was cut for its length. Speech that begins more than
+/// `standby_silence_ms` after that one ended is new, whatever came before.
+pub(crate) fn continues_long_speech(
+    previous: Option<&SegmentInfo>,
+    speech_start: Option<Instant>,
+    config: &Config,
+) -> bool {
+    let Some(previous) = previous.filter(|p| matches!(p.cut, Cut::MaxLength | Cut::HardCut)) else {
+        return false;
+    };
+    let silence = Duration::from_millis(u64::from(config.standby_silence_ms));
+    match (previous.speech_end, speech_start) {
+        (Some(end), Some(start)) => start.saturating_duration_since(end) <= silence,
+        // Without both times the gap is unknown, so it counts as none.
+        _ => true,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,8 +504,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(600);
 /// This long without a backoff, the next one is short again.
 const BACKOFF_MEMORY: Duration = Duration::from_secs(300);
 
-/// Stage A: short, fresh utterances that began after a silence, as many as
-/// the rate limit allows.
+/// Stage A: short, fresh utterances that do not continue a long one, as many
+/// as the rate limit allows.
 #[derive(Debug)]
 pub(crate) struct AsrGate {
     max_samples: usize,
@@ -512,7 +532,9 @@ impl AsrGate {
 
     /// Whether a wake phrase or command could have this shape.
     fn is_candidate(&self, segment: &SegmentInfo) -> bool {
-        segment.cut == Cut::Pause && !segment.after_long && segment.samples <= self.max_samples
+        segment.cut == Cut::Pause
+            && !segment.continues_long_speech
+            && segment.samples <= self.max_samples
     }
 
     /// Which of the segments waiting in the queue, oldest first, to gate: the
@@ -1123,7 +1145,7 @@ mod tests {
         SegmentInfo {
             cut: Cut::Pause,
             samples: 16_000,
-            after_long: false,
+            continues_long_speech: false,
             speech_start: Some(end),
             speech_end: Some(end),
         }
@@ -1163,7 +1185,7 @@ mod tests {
             ),
             (
                 SegmentInfo {
-                    after_long: true,
+                    continues_long_speech: true,
                     ..ok
                 },
                 "the rest of one",
@@ -1189,6 +1211,64 @@ mod tests {
             ..ok
         };
         assert_eq!(g.gate(&undated, t0), skip(SkipReason::Stale));
+    }
+
+    /// What the gate says about a wake-length segment that begins `gap_ms`
+    /// after a `cut` segment ended (`None`: nothing came before it).
+    fn after(previous: Option<(Cut, u64)>) -> Gate {
+        let config = Config::default();
+        let t0 = Instant::now();
+        let long = previous.map(|(cut, _)| SegmentInfo {
+            cut,
+            samples: CAP + 1,
+            ..heard_at(t0)
+        });
+        let start = t0 + Duration::from_millis(previous.map_or(0, |(_, gap_ms)| gap_ms));
+        let wake = SegmentInfo {
+            speech_end: Some(start + Duration::from_millis(700)),
+            continues_long_speech: continues_long_speech(long.as_ref(), Some(start), &config),
+            ..heard_at(start)
+        };
+        let picked_up = start + Duration::from_millis(1500);
+        let mut g = AsrGate::new(&config);
+        assert_eq!(
+            g.newest_candidate(&[wake]).is_some(),
+            g.gate(&wake, picked_up) == Gate::Transcribe,
+            "the queue and the gate agree"
+        );
+        AsrGate::new(&config).gate(&wake, picked_up)
+    }
+
+    #[test]
+    fn a_wake_after_long_speech_and_a_silence_is_a_candidate() {
+        for cut in [Cut::MaxLength, Cut::HardCut] {
+            assert_eq!(after(Some((cut, 60_000))), Gate::Transcribe, "{cut:?}");
+            assert_eq!(after(Some((cut, 801))), Gate::Transcribe, "{cut:?}");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_long_speech_is_dropped() {
+        for cut in [Cut::MaxLength, Cut::HardCut] {
+            for gap_ms in [0, 300, 800] {
+                let gate = after(Some((cut, gap_ms)));
+                assert_eq!(gate, skip(SkipReason::Long), "{cut:?} {gap_ms}");
+            }
+        }
+        // An unknown gap counts as none.
+        let long = SegmentInfo {
+            cut: Cut::HardCut,
+            speech_end: None,
+            ..heard_at(Instant::now())
+        };
+        let now = Some(Instant::now());
+        assert!(continues_long_speech(Some(&long), now, &Config::default()));
+    }
+
+    #[test]
+    fn the_first_segment_and_one_after_a_pause_continue_nothing() {
+        assert_eq!(after(None), Gate::Transcribe);
+        assert_eq!(after(Some((Cut::Pause, 300))), Gate::Transcribe);
     }
 
     #[test]
