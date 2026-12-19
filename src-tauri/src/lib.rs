@@ -29,6 +29,8 @@ mod session;
 mod settings;
 mod shortcut;
 mod signal_handle;
+#[allow(dead_code)] // wired in batch 2
+mod standby;
 mod system_languages;
 mod transcription_coordinator;
 mod transcription_hook;
