@@ -28,6 +28,7 @@ use crate::settings::{get_settings, AppSettings, ShortcutActivation};
 use crate::shortcut;
 use crate::tray::{set_tray_state, TrayIconState};
 use crate::utils;
+use crate::voice_rules_file;
 use crate::TranscriptionCoordinator;
 use log::{debug, error, info, warn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -99,6 +100,26 @@ fn safety_timeout_due(timeout_s: u64, last_speech: Instant, now: Instant) -> boo
     timeout_s > 0 && now.saturating_duration_since(last_speech) >= Duration::from_secs(timeout_s)
 }
 
+/// handy-voice standby: after how long with no speech a session ends; 0 is
+/// never. One started by voice may have been started by a television, so it
+/// also has `standby_idle_s`, and the shorter one counts.
+fn idle_timeout_s(voice: bool, safety_s: u64, standby_idle_s: u32) -> u64 {
+    if !voice {
+        return safety_s;
+    }
+    [safety_s, u64::from(standby_idle_s)]
+        .into_iter()
+        .filter(|s| *s > 0)
+        .min()
+        .unwrap_or(0)
+}
+
+/// Whether a session may press Enter after a paste. One started by voice only
+/// with `standby_session_send`.
+fn may_submit(voice: bool, config: &voice_rules::Config) -> bool {
+    !voice || config.standby_session_send
+}
+
 /// What this session last pasted into one window since that window's last
 /// submit (only its end, which is all spacing looks at).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +155,7 @@ pub(crate) struct PastedText {
     submitted: bool,
 }
 
-pub(crate) fn pasted_text(
+fn pasted_text(
     text: String,
     window: Option<u64>,
     force_submit: bool,
@@ -205,7 +226,7 @@ pub(crate) struct SessionReport {
 /// a stop phrase ("stop listening") is always recognized, then removed from
 /// the text (owner decision 2). Returns the text to paste, whether to submit,
 /// and the control.
-pub(crate) fn apply_rules(
+fn apply_rules(
     formatting: bool,
     text: String,
     base: &voice_rules::Config,
@@ -238,6 +259,9 @@ pub(crate) struct SessionDelivery {
     /// Foreground window when the utterance's speech began.
     onset_window: Option<u64>,
     focus_guard: bool,
+    /// Whether a spoken "send" or the auto-submit setting may press Enter.
+    /// "Jarvis, press enter" asks for it by name and is not affected.
+    pub(crate) may_submit: bool,
     last: Option<LastPaste>,
     /// Makes the WAV name unique.
     pub(crate) file_tag: String,
@@ -252,6 +276,37 @@ impl SessionDelivery {
         PastePlan::Paste {
             prefix: prefix_for(self.last.as_ref(), window_now, text),
         }
+    }
+
+    /// [`apply_rules`]. Without `may_submit`, "send" is a word like any other.
+    pub(crate) fn apply_rules(
+        &self,
+        formatting: bool,
+        text: String,
+        base: &voice_rules::Config,
+    ) -> (String, bool, Option<Control>) {
+        if self.may_submit {
+            return apply_rules(formatting, text, base);
+        }
+        let base = voice_rules::Config {
+            enable_send: false,
+            ..base.clone()
+        };
+        let (text, _, control) = apply_rules(formatting, text, &base);
+        (text, false, control)
+    }
+
+    /// [`pasted_text`], which must know that Enter was not pressed.
+    pub(crate) fn pasted_text(
+        &self,
+        text: String,
+        window: Option<u64>,
+        force_submit: bool,
+        settings: &AppSettings,
+    ) -> PastedText {
+        let mut pasted = pasted_text(text, window, force_submit, settings);
+        pasted.submitted &= self.may_submit;
+        pasted
     }
 
     /// Whether a Jarvis `action` may run now (decision 6).
@@ -419,6 +474,21 @@ fn live() -> MutexGuard<'static, Option<LiveSession>> {
 /// feedback settings say), one recording with offline VAD and segmenting,
 /// and the worker. Runs on the coordinator thread as the `Start` effect.
 pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
+    start_session(app, binding_id, post_process, false);
+}
+
+/// handy-voice standby: "Hey Jarvis" starts a session, whatever the session
+/// and activation settings say. What was said while it was starting becomes
+/// its first words. Unless the rules file says otherwise, it never presses
+/// Enter after a paste, and it ends after a while without speech. Never
+/// post-processed. Runs on the coordinator thread.
+pub fn start_voice(app: &AppHandle, binding_id: &str) {
+    if actions::prepare_to_record(app) {
+        start_session(app, binding_id, false, true);
+    }
+}
+
+fn start_session(app: &AppHandle, binding_id: &str, post_process: bool, voice: bool) {
     let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
     let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
     let settings = get_settings(app);
@@ -449,7 +519,12 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
         probe: Some(probe),
     };
     // Offline VAD: its short hangover is what the segmenter's silence counts on.
-    let readiness = match rm.try_start_session_recording(binding_id, VadPolicy::Offline, capture) {
+    let started = if voice {
+        rm.try_start_voice_session_recording(binding_id, VadPolicy::Offline, capture)
+    } else {
+        rm.try_start_session_recording(binding_id, VadPolicy::Offline, capture)
+    };
+    let readiness = match started {
         Ok(readiness) => readiness,
         Err(err) => {
             warn!("Session did not start: {err:#}");
@@ -491,7 +566,17 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
         let shared = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("voice-session".into())
-            .spawn(move || run_worker(app, id, received, post_process, cancel_generation, shared))
+            .spawn(move || {
+                run_worker(
+                    app,
+                    id,
+                    received,
+                    post_process,
+                    voice,
+                    cancel_generation,
+                    shared,
+                )
+            })
     };
     let worker = match worker {
         Ok(worker) => worker,
@@ -506,7 +591,13 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
         }
     };
 
-    spawn_safety_timer(app, id, settings.session_safety_timeout_s, &shared);
+    let timeout_s = if voice {
+        let standby_idle_s = voice_rules_file::config(app).standby_session_idle_timeout_s;
+        idle_timeout_s(true, settings.session_safety_timeout_s, standby_idle_s)
+    } else {
+        settings.session_safety_timeout_s
+    };
+    spawn_safety_timer(app, id, timeout_s, &shared);
     *live() = Some(LiveSession {
         id,
         binding_id: binding_id.to_string(),
@@ -555,6 +646,7 @@ fn run_worker(
     id: u64,
     received: mpsc::Receiver<Segment>,
     post_process: bool,
+    voice: bool,
     cancel_generation: u64,
     shared: Arc<Shared>,
 ) {
@@ -585,6 +677,7 @@ fn run_worker(
         let delivery = SessionDelivery {
             onset_window: segment.onset,
             focus_guard: settings.session_focus_guard && cfg!(target_os = "windows"),
+            may_submit: !voice || may_submit(voice, &voice_rules_file::config(&app)),
             last: state.last.clone(),
             file_tag: format!("s{id}-{delivered}"),
             report,
@@ -638,6 +731,11 @@ fn run_worker(
 /// where sessions start and stop.
 pub fn is_live(id: u64) -> bool {
     live().as_ref().is_some_and(|session| session.id == id)
+}
+
+/// Whether a session is live.
+pub fn is_running() -> bool {
+    live().is_some()
 }
 
 /// Ends the live session, if there is one, as the `Stop` effect: the
@@ -783,6 +881,7 @@ mod tests {
         SessionDelivery {
             onset_window: onset,
             focus_guard,
+            may_submit: true,
             last,
             file_tag: "s1-1".into(),
             report: mpsc::channel().0,
@@ -1190,6 +1289,109 @@ mod tests {
         );
         assert!(after.end_session);
         assert!(!state.take_arm(true, Some(t0)));
+    }
+
+    // handy-voice standby: sessions started by voice.
+
+    /// One utterance of a voice-started session, with this rules file.
+    fn voice_delivery(config: &voice_rules::Config) -> SessionDelivery {
+        SessionDelivery {
+            may_submit: may_submit(true, config),
+            ..delivery(true, A, None)
+        }
+    }
+
+    #[test]
+    fn a_voice_session_pastes_but_never_submits() {
+        let config = voice_rules::Config::default();
+        let d = voice_delivery(&config);
+        for text in ["Sounds good send", "Send.", "Hello there."] {
+            let (pasted, submit, control) = d.apply_rules(true, text.into(), &config);
+            assert_eq!((pasted.as_str(), submit, control), (text, false, None));
+        }
+        // Not through Handy's own auto-submit either.
+        let settings = AppSettings {
+            auto_submit: true,
+            ..get_default_settings()
+        };
+        for force_submit in [false, true] {
+            let pasted = d.pasted_text("Hi.".into(), A, force_submit, &settings);
+            assert!(!pasted.submitted);
+            assert!(pasted.text.starts_with("Hi."), "still pasted");
+        }
+        // "Stop listening" ends it as always.
+        assert_eq!(
+            d.apply_rules(true, "Thanks. Stop listening.".into(), &config),
+            ("Thanks.".into(), false, Some(Control::StopListening))
+        );
+    }
+
+    #[test]
+    fn jarvis_send_in_a_voice_session_submits_nothing() {
+        let config = Arc::new(voice_rules::Config::default());
+        // After a wake phrase or an arm it is no command, and it is swallowed
+        // before any paste.
+        for (text, armed) in [("Jarvis send", false), ("Send.", true)] {
+            let command =
+                jarvis_exec::command_in(true, text, || Arc::clone(&config), true, armed).unwrap();
+            assert_eq!(command.step, jarvis_exec::JarvisStep::Swallow, "{text}");
+        }
+    }
+
+    #[test]
+    fn send_works_as_usual_when_allowed_or_in_a_hotkey_session() {
+        let off = voice_rules::Config::default();
+        let on = voice_rules::Config {
+            standby_session_send: true,
+            ..voice_rules::Config::default()
+        };
+        let settings = AppSettings {
+            auto_submit: true,
+            ..get_default_settings()
+        };
+        let hotkey = SessionDelivery {
+            may_submit: may_submit(false, &off),
+            ..delivery(true, A, None)
+        };
+        for d in [voice_delivery(&on), hotkey] {
+            assert_eq!(
+                d.apply_rules(true, "Sounds good send".into(), &on),
+                ("Sounds good".into(), true, None)
+            );
+            assert!(d.pasted_text("Hi.".into(), A, false, &settings).submitted);
+        }
+    }
+
+    #[test]
+    fn the_idle_timeout_is_for_voice_sessions_only() {
+        let default = voice_rules::Config::default().standby_session_idle_timeout_s;
+        assert_eq!(default, 300);
+        assert_eq!(idle_timeout_s(true, 0, default), 300);
+        assert_eq!(idle_timeout_s(true, 120, default), 120, "the shorter one");
+        assert_eq!(idle_timeout_s(true, 900, default), 300);
+        assert_eq!(idle_timeout_s(true, 900, 0), 900);
+        assert_eq!(idle_timeout_s(true, 0, 0), 0, "off");
+        for safety in [0, 120, 900] {
+            assert_eq!(idle_timeout_s(false, safety, default), safety);
+        }
+    }
+
+    #[test]
+    fn speech_restarts_the_idle_timeout_of_a_voice_session() {
+        let timeout = idle_timeout_s(true, 0, 300);
+        let s = Duration::from_secs;
+        let shared = Shared::new();
+        let started = shared.last_speech();
+        assert!(!safety_timeout_due(timeout, started, started + s(299)));
+        assert!(safety_timeout_due(timeout, started, started + s(300)));
+        std::thread::sleep(Duration::from_millis(5));
+        shared.heard_speech();
+        let spoke = shared.last_speech();
+        assert!(!safety_timeout_due(timeout, spoke, started + s(300)));
+        assert!(safety_timeout_due(timeout, spoke, spoke + s(300)));
+        // A hotkey session of any length goes on.
+        let hotkey = idle_timeout_s(false, 0, 300);
+        assert!(!safety_timeout_due(hotkey, started, started + s(100_000)));
     }
 
     #[test]

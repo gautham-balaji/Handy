@@ -388,7 +388,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                 let (final_text, force_submit, control) = match &voice_session {
                     // A session also listens for "stop listening", with or
                     // without voice rules.
-                    Some(_) => session::apply_rules(
+                    Some(s) => s.apply_rules(
                         get_settings(&ah).voice_rules_enabled,
                         final_text,
                         &voice_rules_file::config(&ah),
@@ -452,15 +452,20 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                                 _ => final_text,
                             };
                             let session_text = voice_session.as_ref().map(|_| final_text.clone());
+                            let never_submit =
+                                voice_session.as_ref().is_some_and(|s| !s.may_submit);
                             let pasted = if focus_blocked {
                                 Err(FOCUS_CHANGED.to_string())
                             } else if final_text.is_empty() {
                                 utils::submit_without_paste(ah_clone.clone())
-                            } else if force_submit {
+                            } else if force_submit || never_submit {
                                 utils::paste_with_options(
                                     final_text,
                                     ah_clone.clone(),
-                                    utils::PasteOptions { force_submit },
+                                    utils::PasteOptions {
+                                        force_submit,
+                                        never_submit,
+                                    },
                                 )
                             } else {
                                 utils::paste(final_text, ah_clone.clone())
@@ -530,7 +535,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
                                 let typed = outcome == TranscriptionOutcome::Typed;
                                 s.send(SessionReport {
                                     pasted: typed.then(|| {
-                                        session::pasted_text(
+                                        s.pasted_text(
                                             text,
                                             window_now,
                                             force_submit,
@@ -1139,47 +1144,58 @@ pub(crate) async fn process_transcription_output(
     }
 }
 
+/// Starts loading the ASR and VAD models, in parallel and in the background.
+/// False, after telling the user why, if nothing can transcribe a recording:
+/// then don't open the mic.
+pub(crate) fn prepare_to_record(app: &AppHandle) -> bool {
+    let tm = app.state::<Arc<TranscriptionManager>>();
+    let rm = app.state::<Arc<AudioRecordingManager>>();
+
+    // An empty selection has nothing to load; the check below says so.
+    let selected_model = get_settings(app).selected_model;
+    let load_started = !selected_model.is_empty() && tm.initiate_model_load(true);
+    let rm_clone = Arc::clone(&rm);
+    std::thread::spawn(move || {
+        if let Err(e) = rm_clone.preload_vad() {
+            debug!("VAD pre-load failed: {}", e);
+        }
+    });
+
+    // A load started above reports its own failure; one already running
+    // doesn't.
+    if !tm.is_model_loaded() {
+        if selected_model.is_empty() {
+            warn!("Not starting recording: no model is selected");
+            tm.raise_no_model_selected();
+            return false;
+        }
+        if let Err(e) = app
+            .state::<Arc<ModelManager>>()
+            .get_model_path(&selected_model)
+        {
+            warn!("Not starting recording: no model can transcribe it ({})", e);
+            if !load_started {
+                tm.raise_model_load_failed(&selected_model, &e);
+            }
+            return false;
+        }
+    }
+    true
+}
+
 impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         let start_time = Instant::now();
         debug!("TranscribeAction::start called for binding: {}", binding_id);
 
-        // Load model in the background
         let tm = app.state::<Arc<TranscriptionManager>>();
         let rm = app.state::<Arc<AudioRecordingManager>>();
 
-        // Load ASR model and VAD model in parallel
         let kickoff_started = Instant::now();
-        // An empty selection has nothing to load; the check below says so.
-        let selected_model = get_settings(app).selected_model;
-        let load_started = !selected_model.is_empty() && tm.initiate_model_load(true);
-        let rm_clone = Arc::clone(&rm);
-        std::thread::spawn(move || {
-            if let Err(e) = rm_clone.preload_vad() {
-                debug!("VAD pre-load failed: {}", e);
-            }
-        });
-        let kickoff_elapsed = kickoff_started.elapsed();
-
-        // Don't open the mic if nothing can transcribe the recording. A load
-        // started above reports its own failure; one already running doesn't.
-        if !tm.is_model_loaded() {
-            if selected_model.is_empty() {
-                warn!("Not starting recording: no model is selected");
-                tm.raise_no_model_selected();
-                return;
-            }
-            if let Err(e) = app
-                .state::<Arc<ModelManager>>()
-                .get_model_path(&selected_model)
-            {
-                warn!("Not starting recording: no model can transcribe it ({})", e);
-                if !load_started {
-                    tm.raise_model_load_failed(&selected_model, &e);
-                }
-                return;
-            }
+        if !prepare_to_record(app) {
+            return;
         }
+        let kickoff_elapsed = kickoff_started.elapsed();
 
         // handy-voice: with session mode on and Toggle activation, this press
         // starts a hands-free session instead of a single recording.

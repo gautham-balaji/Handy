@@ -901,6 +901,15 @@ pub struct PasteOptions {
     /// Press the configured auto-submit key (Enter, Ctrl+Enter, ...) after
     /// this paste even when the auto-submit setting is off.
     pub force_submit: bool,
+    /// handy-voice: never press it after this paste, whatever the setting or
+    /// `force_submit` say.
+    pub never_submit: bool,
+}
+
+impl PasteOptions {
+    fn submits(self, auto_submit: bool, paste_method: PasteMethod) -> bool {
+        !self.never_submit && should_submit(auto_submit, self.force_submit, paste_method)
+    }
 }
 
 /// What [`paste`] did with the text.
@@ -986,7 +995,7 @@ fn paste_as_configured(
     options: PasteOptions,
 ) -> Result<(), String> {
     let paste_method = settings.paste_method;
-    let submit = should_submit(settings.auto_submit, options.force_submit, paste_method);
+    let submit = options.submits(settings.auto_submit, paste_method);
     let paste_delay_ms = settings.paste_delay_ms;
     let paste_delay_after_ms = settings.paste_delay_after_ms;
 
@@ -1243,6 +1252,34 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
     #[test]
     fn default_paste_options_do_not_force_submit() {
         assert!(!PasteOptions::default().force_submit);
+    }
+
+    #[test]
+    fn never_submit_beats_the_setting_and_a_spoken_send() {
+        for method in [
+            PasteMethod::CtrlV,
+            PasteMethod::Direct,
+            PasteMethod::ShiftInsert,
+            PasteMethod::CtrlShiftV,
+            PasteMethod::None,
+            PasteMethod::ExternalScript,
+        ] {
+            for (auto_submit, force_submit) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let options = |never_submit| PasteOptions {
+                    force_submit,
+                    never_submit,
+                };
+                assert!(!options(true).submits(auto_submit, method), "{method:?}");
+                // Without it, nothing changes.
+                assert_eq!(
+                    options(false).submits(auto_submit, method),
+                    should_submit(auto_submit, force_submit, method),
+                );
+            }
+        }
+        assert!(!PasteOptions::default().never_submit);
     }
 
     #[test]

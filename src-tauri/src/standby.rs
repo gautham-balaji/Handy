@@ -14,6 +14,7 @@
 use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
 use crate::audio_toolkit::segmenter::{Cut, SegmenterConfig};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use voice_rules::{Action, Config, StandbyParse};
 
@@ -241,8 +242,26 @@ pub(crate) trait StandbyHost {
     fn hide_indicator(&mut self);
     /// Opens the microphone for standby. False when that fails.
     fn start_listening(&mut self) -> bool;
-    /// Closes standby's capture. Harmless when a recording already took over.
+    /// Standby no longer listens: whatever it still has queued is void. Called
+    /// on every way out. After a takeover the recording has the microphone, and
+    /// its stream must stay open; otherwise [`Self::release`] follows.
     fn stop_listening(&mut self);
+    /// Standby is paused or off: closes the microphone (a recording that has
+    /// it closes it at its end) and no longer keeps the model loaded.
+    /// `unload`: the model may be unloaded right away, as nothing is using it.
+    fn release(&mut self, unload: bool) {
+        let _ = unload;
+    }
+    /// Whether standby's capture really runs. A recording that took the
+    /// microphone and then failed to start leaves none.
+    fn is_listening(&mut self) -> bool {
+        true
+    }
+    /// Whether [`Self::start_listening`] failed only because a recording just
+    /// took the microphone.
+    fn recording_has_microphone(&mut self) -> bool {
+        false
+    }
     fn play(&mut self, sound: StandbySound);
     fn log(&mut self, code: &'static str);
 }
@@ -256,6 +275,8 @@ pub(crate) struct StandbyController {
     pauses: PauseSet,
     owner: Option<Owner>,
     listening: bool,
+    /// It has the model and the stream, also while a recording uses them.
+    holds: bool,
     /// The last state logged.
     logged: StandbyState,
 }
@@ -267,6 +288,7 @@ impl StandbyController {
             pauses: PauseSet::default(),
             owner: None,
             listening: false,
+            holds: false,
             logged: StandbyState::Off,
         }
     }
@@ -282,7 +304,7 @@ impl StandbyController {
     }
 
     /// Turns standby on. Without a loaded model or an indicator it stays off.
-    pub(crate) fn enable(&mut self, host: &mut impl StandbyHost, model_loaded: bool) {
+    pub(crate) fn enable(&mut self, host: &mut (impl StandbyHost + ?Sized), model_loaded: bool) {
         if self.on {
             return;
         }
@@ -295,25 +317,39 @@ impl StandbyController {
         self.settle(host, true);
     }
 
-    pub(crate) fn disable(&mut self, host: &mut impl StandbyHost) {
+    pub(crate) fn disable(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
         self.on = false;
         self.settle(host, false);
     }
 
     /// A recording or session starts, by hotkey or by voice.
-    pub(crate) fn recording_started(&mut self, owner: Owner, host: &mut impl StandbyHost) {
+    pub(crate) fn recording_started(
+        &mut self,
+        owner: Owner,
+        host: &mut (impl StandbyHost + ?Sized),
+    ) {
         self.owner = Some(owner);
         self.settle(host, false);
     }
 
+    /// A recording or session wanted to start and did not. If it had already
+    /// taken the microphone, standby must not go on believing that it
+    /// listens: it starts again, or pauses if the microphone is broken.
+    pub(crate) fn start_failed(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+        if self.listening && !host.is_listening() {
+            self.recording_started(Owner::Recording, host);
+            self.coordinator_idle(host);
+        }
+    }
+
     /// Nothing is recording or processing any more. Harmless to repeat.
-    pub(crate) fn coordinator_idle(&mut self, host: &mut impl StandbyHost) {
+    pub(crate) fn coordinator_idle(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
         self.owner = None;
         self.settle(host, false);
     }
 
     /// The user pauses, by voice or from the tray.
-    pub(crate) fn pause(&mut self, reason: PauseReason, host: &mut impl StandbyHost) {
+    pub(crate) fn pause(&mut self, reason: PauseReason, host: &mut (impl StandbyHost + ?Sized)) {
         if !self.on {
             return;
         }
@@ -326,7 +362,11 @@ impl StandbyController {
     }
 
     /// The supervisor's current reasons. The user's own pauses stay.
-    pub(crate) fn set_auto_pauses(&mut self, reasons: PauseSet, host: &mut impl StandbyHost) {
+    pub(crate) fn set_auto_pauses(
+        &mut self,
+        reasons: PauseSet,
+        host: &mut (impl StandbyHost + ?Sized),
+    ) {
         if !self.on {
             return;
         }
@@ -349,7 +389,7 @@ impl StandbyController {
 
     /// The user resumes from the tray. It also retries a failed microphone
     /// and ends a `standby_max_hours` pause; the caller restarts that clock.
-    pub(crate) fn resume(&mut self, host: &mut impl StandbyHost) {
+    pub(crate) fn resume(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
         for reason in [
             PauseReason::Voice,
             PauseReason::Tray,
@@ -363,51 +403,72 @@ impl StandbyController {
 
     /// Opens or closes the microphone to match the state. `announce`: play
     /// the on tone if standby starts listening.
-    fn settle(&mut self, host: &mut impl StandbyHost, announce: bool) {
+    fn settle(&mut self, host: &mut (impl StandbyHost + ?Sized), announce: bool) {
         if self.apply(host, announce) {
             host.play(StandbySound::Off);
         }
         self.log_state(host);
     }
 
-    fn settle_after_error(&mut self, host: &mut impl StandbyHost) {
+    fn settle_after_error(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
         self.apply(host, true);
         self.log_state(host);
     }
 
     /// Returns whether the microphone failed to open.
-    fn apply(&mut self, host: &mut impl StandbyHost, announce: bool) -> bool {
+    fn apply(&mut self, host: &mut (impl StandbyHost + ?Sized), announce: bool) -> bool {
         let wanted = self.state() == StandbyState::Standby;
-        if wanted == self.listening {
-            return false;
-        }
-        if !wanted {
+        if self.listening && !wanted {
             host.stop_listening();
             self.listening = false;
+            // Before the indicator hides, so the microphone closes first.
+            self.release_unless_active(host);
             host.hide_indicator();
+            return false;
+        }
+        // Paused or turned off while a recording has the microphone.
+        self.release_unless_active(host);
+        if wanted == self.listening {
             return false;
         }
         if !host.show_indicator() {
             // Never listen without a visible sign.
             self.on = false;
+            self.release_unless_active(host);
             host.log("refused reason=no_indicator");
             return false;
         }
         if !host.start_listening() {
             host.hide_indicator();
+            if host.recording_has_microphone() {
+                // Its start is about to be reported; standby is back after it.
+                return false;
+            }
             self.pauses.insert(PauseReason::MicError);
+            self.release_unless_active(host);
             return true;
         }
         self.listening = true;
+        self.holds = true;
         if announce {
             host.play(StandbySound::On);
         }
         false
     }
 
+    /// Gives up the microphone and the model once standby is paused or off. A
+    /// recording alone changes nothing: standby wants both right after it.
+    fn release_unless_active(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+        let active = self.on && self.pauses.is_empty();
+        if self.holds && !active {
+            self.holds = false;
+            host.release(self.owner.is_none());
+        }
+    }
+
     /// Logs a change to standby, paused or off. Recordings and sessions have
     /// their own lines.
-    fn log_state(&mut self, host: &mut impl StandbyHost) {
+    fn log_state(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
         let state = self.state();
         if state == self.logged {
             return;
@@ -420,6 +481,52 @@ impl StandbyController {
         }
         self.logged = state;
     }
+}
+
+// ---- the running standby, if there is one
+
+/// The controller and what it controls, while standby is on.
+struct Running {
+    controller: StandbyController,
+    host: Box<dyn StandbyHost + Send>,
+}
+
+/// Holds the [`Running`] standby; empty while standby is off, and then every
+/// call below does nothing.
+struct Slot(Mutex<Option<Running>>);
+
+static STANDBY: Slot = Slot(Mutex::new(None));
+
+impl Slot {
+    /// Runs `f` on the running standby. Forgets it once it is off.
+    fn with(&self, f: impl FnOnce(&mut StandbyController, &mut dyn StandbyHost)) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(running) = slot.as_mut() else {
+            return;
+        };
+        f(&mut running.controller, running.host.as_mut());
+        if running.controller.state() == StandbyState::Off {
+            *slot = None;
+        }
+    }
+
+    fn start_result(&self, started: bool, session: bool) {
+        self.with(|controller, host| match (started, session) {
+            (false, _) => controller.start_failed(host),
+            (true, false) => controller.recording_started(Owner::Recording, host),
+            (true, true) => controller.recording_started(Owner::Session, host),
+        });
+    }
+}
+
+/// The coordinator started a recording or session, or failed to.
+pub(crate) fn start_result(started: bool, session: bool) {
+    STANDBY.start_result(started, session);
+}
+
+/// The coordinator is idle: standby may listen again. Harmless to repeat.
+pub(crate) fn resume_if_enabled() {
+    STANDBY.with(|controller, host| controller.coordinator_idle(host));
 }
 
 // ---- which speech is transcribed
@@ -786,6 +893,11 @@ mod tests {
         no_microphone: bool,
         shown: bool,
         open: bool,
+        /// A recording took the microphone, then did not start.
+        lost: bool,
+        /// A recording has the microphone.
+        taken: bool,
+        released: Vec<bool>,
         calls: Vec<&'static str>,
         sounds: Vec<StandbySound>,
         log: Vec<&'static str>,
@@ -806,8 +918,19 @@ mod tests {
             assert!(self.shown, "opened without the indicator");
             assert!(!self.open, "opened twice");
             self.calls.push("open");
-            self.open = !self.no_microphone;
+            self.open = !self.no_microphone && !self.taken;
+            self.lost = false;
             self.open
+        }
+        fn release(&mut self, unload: bool) {
+            assert!(!self.open, "still listening");
+            self.released.push(unload);
+        }
+        fn is_listening(&mut self) -> bool {
+            self.open && !self.lost
+        }
+        fn recording_has_microphone(&mut self) -> bool {
+            self.taken
         }
         fn stop_listening(&mut self) {
             self.calls.push("close");
@@ -1045,6 +1168,176 @@ mod tests {
         assert!(host.calls.is_empty());
         c.coordinator_idle(&mut host);
         assert_eq!(c.state(), StandbyState::Standby);
+    }
+
+    // ---- giving the microphone up and getting it back
+
+    #[test]
+    fn a_takeover_keeps_the_stream_and_the_model() {
+        for owner in [Owner::Recording, Owner::Session] {
+            let (mut c, mut host) = listening();
+            c.recording_started(owner, &mut host);
+            c.coordinator_idle(&mut host);
+            assert_eq!(c.state(), StandbyState::Standby);
+            assert!(host.released.is_empty(), "{owner:?}");
+        }
+    }
+
+    #[test]
+    fn pausing_or_turning_off_releases_both_once() {
+        let actions: [fn(&mut StandbyController, &mut FakeHost); 4] = [
+            |c, host| c.pause(Voice, host),
+            |c, host| c.pause(Tray, host),
+            |c, host| c.set_auto_pauses(set(&[Locked]), host),
+            |c, host| c.disable(host),
+        ];
+        for act in actions {
+            let (mut c, mut host) = listening();
+            act(&mut c, &mut host);
+            act(&mut c, &mut host);
+            assert_eq!(host.released, [true]);
+            // During a recording too, but then the model is in use.
+            for owner in [Owner::Recording, Owner::Session] {
+                let (mut c, mut host) = listening();
+                c.recording_started(owner, &mut host);
+                act(&mut c, &mut host);
+                assert_eq!(host.released, [false]);
+                c.coordinator_idle(&mut host);
+                assert_eq!(host.released, [false]);
+                assert!(!host.open);
+            }
+        }
+    }
+
+    #[test]
+    fn a_takeover_that_fails_is_noticed() {
+        // It had taken the microphone: standby opens it again, silently.
+        let (mut c, mut host) = listening();
+        host.lost = true;
+        c.start_failed(&mut host);
+        assert_eq!(c.state(), StandbyState::Standby);
+        assert_eq!(host.calls, ["close", "hide", "show", "open"]);
+        assert!(host.is_listening() && host.sounds.is_empty());
+
+        // The microphone is broken: paused, not deaf.
+        let (mut c, mut host) = listening();
+        host.lost = true;
+        host.no_microphone = true;
+        c.start_failed(&mut host);
+        assert_eq!(c.state(), paused(&[MicError]));
+        assert!(!host.shown);
+        assert_eq!(host.sounds(), [StandbySound::Off]);
+        assert_eq!(host.released, [true]);
+
+        // It never got that far (no model): standby just goes on.
+        let (mut c, mut host) = listening();
+        c.start_failed(&mut host);
+        assert_eq!(c.state(), StandbyState::Standby);
+        assert!(host.calls.is_empty());
+    }
+
+    #[test]
+    fn a_recording_that_wins_the_race_for_the_microphone_is_no_error() {
+        let (mut c, mut host) = listening();
+        c.pause(Tray, &mut host);
+        host.sounds();
+        host.taken = true;
+        c.resume(&mut host);
+        assert!(host.sounds.is_empty() && !host.shown);
+        c.recording_started(Owner::Recording, &mut host);
+        assert_eq!(c.state(), StandbyState::Busy);
+        host.taken = false;
+        c.coordinator_idle(&mut host);
+        assert_eq!(c.state(), StandbyState::Standby);
+        assert!(host.open && host.shown);
+    }
+
+    /// A host the test can still look at once the slot has it.
+    #[derive(Clone, Default)]
+    struct SharedHost(std::sync::Arc<Mutex<FakeHost>>);
+
+    impl SharedHost {
+        fn get(&self) -> std::sync::MutexGuard<'_, FakeHost> {
+            self.0.lock().unwrap()
+        }
+    }
+
+    impl StandbyHost for SharedHost {
+        fn show_indicator(&mut self) -> bool {
+            self.get().show_indicator()
+        }
+        fn hide_indicator(&mut self) {
+            self.get().hide_indicator();
+        }
+        fn start_listening(&mut self) -> bool {
+            self.get().start_listening()
+        }
+        fn stop_listening(&mut self) {
+            self.get().stop_listening();
+        }
+        fn release(&mut self, unload: bool) {
+            self.get().release(unload);
+        }
+        fn is_listening(&mut self) -> bool {
+            self.get().is_listening()
+        }
+        fn recording_has_microphone(&mut self) -> bool {
+            self.get().recording_has_microphone()
+        }
+        fn play(&mut self, sound: StandbySound) {
+            self.get().play(sound);
+        }
+        fn log(&mut self, code: &'static str) {
+            self.get().log(code);
+        }
+    }
+
+    /// A slot with standby listening, as the coordinator's hooks find it.
+    fn running() -> (Slot, SharedHost) {
+        let host = SharedHost::default();
+        let mut controller = StandbyController::new();
+        controller.enable(&mut *host.get(), true);
+        host.get().calls.clear();
+        let running = Running {
+            controller,
+            host: Box::new(host.clone()),
+        };
+        (Slot(Mutex::new(Some(running))), host)
+    }
+
+    #[test]
+    fn the_coordinator_hooks_follow_a_recording() {
+        let (slot, host) = running();
+        let idle = || slot.with(|c, host| c.coordinator_idle(host));
+        idle();
+        assert!(host.get().calls.is_empty(), "already listening");
+        for session in [false, true] {
+            slot.start_result(true, session);
+            assert!(!host.get().open);
+            idle();
+            idle();
+            let calls = std::mem::take(&mut host.get().calls);
+            assert_eq!(calls, ["close", "hide", "show", "open"]);
+        }
+        // Not started, after the takeover: told all the same.
+        host.get().lost = true;
+        slot.start_result(false, false);
+        assert!(host.get().is_listening());
+    }
+
+    #[test]
+    fn the_coordinator_hooks_do_nothing_while_standby_is_off() {
+        let empty = Slot(Mutex::new(None));
+        empty.start_result(true, true);
+        empty.start_result(false, false);
+        empty.with(|_, _| panic!("nothing runs"));
+        assert!(STANDBY.0.lock().unwrap().is_none(), "nothing starts it");
+
+        let (slot, host) = running();
+        slot.with(|c, host| c.disable(host));
+        assert!(slot.0.lock().unwrap().is_none());
+        slot.with(|_, _| panic!("off"));
+        assert!(!host.get().open);
     }
 
     #[test]

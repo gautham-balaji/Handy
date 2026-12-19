@@ -1280,7 +1280,6 @@ impl AudioRecordingManager {
     /// handy-voice: like [`Self::try_start_session_recording`], for a session
     /// started by voice from standby. What was said since the wake phrase,
     /// while the session was starting, becomes its first words.
-    #[allow(dead_code)] // wired in batch 2b
     pub fn try_start_voice_session_recording(
         &self,
         binding_id: &str,

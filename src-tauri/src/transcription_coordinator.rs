@@ -1,6 +1,7 @@
 use crate::actions::ACTION_MAP;
 use crate::managers::audio::AudioRecordingManager;
 use crate::settings::ShortcutActivation;
+use crate::standby;
 use log::{debug, error, warn};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -15,6 +16,10 @@ const DEBOUNCE: Duration = Duration::from_millis(30);
 const RELEASE_GRACE: Duration = Duration::from_millis(50);
 /// The "hotkey" a session's own end request reports to the stop action.
 const END_SESSION_SOURCE: &str = "end-session";
+/// handy-voice: what a start by voice from standby reports as its "hotkey".
+const VOICE_SOURCE: &str = "voice";
+/// handy-voice: the binding a voice start records under (no post-processing).
+const VOICE_BINDING: &str = "transcribe";
 
 /// Recording phase events for windows that follow along (onboarding's Try it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -199,6 +204,8 @@ enum Effect {
     Start {
         binding_id: String,
         hotkey_string: String,
+        /// handy-voice: "Hey Jarvis" from standby: always a session.
+        voice: bool,
     },
     Stop {
         binding_id: String,
@@ -219,6 +226,8 @@ enum Command {
     EndSession {
         session: u64,
     },
+    /// handy-voice: standby heard a start phrase ("Hey Jarvis").
+    VoiceStart,
 }
 
 /// Decide whether a key-up should be deferred (so auto-repeat can cancel it)
@@ -292,6 +301,12 @@ impl CoordinatorState {
     fn is_locked(&self) -> bool {
         self.hold.as_ref().is_some_and(|h| h.locked)
             || self.pending_press.as_ref().is_some_and(|p| p.locked)
+    }
+
+    /// handy-voice: nothing is recording, processing or about to start, so
+    /// standby may have the microphone.
+    fn is_settled(&self) -> bool {
+        self.stage == Stage::Idle && self.pending_press.is_none()
     }
 
     /// A recording is running and outlives its key (a tap, or toggle mode).
@@ -403,6 +418,7 @@ impl CoordinatorState {
                         input.hotkey_string,
                         now,
                         locked,
+                        false,
                     ));
                 }
                 Stage::Recording(id) if id == &input.binding_id => {
@@ -539,6 +555,29 @@ impl CoordinatorState {
         Some(self.begin_processing(binding_id, END_SESSION_SOURCE.to_string()))
     }
 
+    /// handy-voice: a start phrase heard in standby. Starts a session, which
+    /// is a locked recording whatever the activation mode. Standby only
+    /// listens while nothing else runs, so in any other stage a press came
+    /// first and wins.
+    fn on_voice_start(&mut self, now: Instant) -> Option<Effect> {
+        let ignored = match self.stage {
+            Stage::Idle => None,
+            Stage::Recording(_) => Some("voice_start ignored stage=recording"),
+            Stage::Processing => Some("voice_start ignored stage=processing"),
+        };
+        if let Some(code) = ignored {
+            standby::standby_log(code, &[]);
+            return None;
+        }
+        Some(self.begin_recording(
+            VOICE_BINDING.to_string(),
+            VOICE_SOURCE.to_string(),
+            now,
+            true,
+            true,
+        ))
+    }
+
     fn on_processing_finished(&mut self) -> Option<Effect> {
         self.stage = Stage::Idle;
         self.hold = None;
@@ -552,6 +591,7 @@ impl CoordinatorState {
             pending.hotkey_string,
             pending.pressed_at,
             pending.locked,
+            false,
         ))
     }
 
@@ -573,12 +613,14 @@ impl CoordinatorState {
         hotkey_string: String,
         pressed_at: Instant,
         locked: bool,
+        voice: bool,
     ) -> Effect {
         self.stage = Stage::Recording(binding_id.clone());
         self.hold = Some(Hold { pressed_at, locked });
         Effect::Start {
             binding_id,
             hotkey_string,
+            voice,
         }
     }
 
@@ -625,6 +667,7 @@ impl TranscriptionCoordinator {
                                 if !was_locked && state.is_recording_locked() {
                                     emit_recording_phase(&app, RecordingPhase::Locked);
                                 }
+                                resume_standby(&state);
                                 continue;
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -673,10 +716,16 @@ impl TranscriptionCoordinator {
                                 run_effect(&app, &mut state, effect);
                             }
                         }
+                        Command::VoiceStart => {
+                            if let Some(effect) = state.on_voice_start(Instant::now()) {
+                                run_effect(&app, &mut state, effect);
+                            }
+                        }
                     }
                     if !was_locked && state.is_recording_locked() {
                         emit_recording_phase(&app, RecordingPhase::Locked);
                     }
+                    resume_standby(&state);
                 }
                 debug!("Transcription coordinator exited");
             }));
@@ -766,10 +815,28 @@ impl TranscriptionCoordinator {
         }
     }
 
+    /// handy-voice: ask to start a hands-free session, for a start phrase
+    /// heard in standby.
+    pub fn notify_voice_start(&self) {
+        if self.tx.send(Command::VoiceStart).is_err() {
+            warn!("Transcription coordinator channel closed");
+        }
+    }
+
     pub fn notify_processing_finished(&self) {
         if self.tx.send(Command::ProcessingFinished).is_err() {
             warn!("Transcription coordinator channel closed");
         }
+    }
+}
+
+/// handy-voice: the idle hook. Standby gives the microphone up to every
+/// recording and gets it back here, on this thread, once the pipeline has
+/// drained. Called after every command; it does nothing without standby or
+/// when standby already listens.
+fn resume_standby(state: &CoordinatorState) {
+    if state.is_settled() {
+        standby::resume_if_enabled();
     }
 }
 
@@ -778,9 +845,15 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
         Effect::Start {
             binding_id,
             hotkey_string,
+            voice,
         } => {
-            let started = start(app, &binding_id, &hotkey_string);
+            let started = if voice {
+                start_by_voice(app, &binding_id)
+            } else {
+                start(app, &binding_id, &hotkey_string)
+            };
             state.on_start_result(&binding_id, started);
+            standby::start_result(started, crate::session::is_running());
             if started {
                 emit_recording_phase(app, RecordingPhase::Started);
             }
@@ -803,13 +876,32 @@ fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str) -> bool {
         return false;
     };
     action.start(app, binding_id, hotkey_string);
-    let recording = app
-        .try_state::<Arc<AudioRecordingManager>>()
-        .is_some_and(|a| a.is_recording());
+    let recording = is_recording(app);
     if !recording {
         debug!("Start for '{binding_id}' did not begin recording; staying idle");
     }
     recording
+}
+
+/// handy-voice: like [`start`], for a start phrase heard in standby. It always
+/// starts a session, so it does not go through `ACTION_MAP`.
+fn start_by_voice(app: &AppHandle, binding_id: &str) -> bool {
+    crate::session::start_voice(app, binding_id);
+    let started = is_recording(app);
+    standby::standby_log(
+        if started {
+            "wake result=session_started"
+        } else {
+            "wake result=failed"
+        },
+        &[],
+    );
+    started
+}
+
+fn is_recording(app: &AppHandle) -> bool {
+    app.try_state::<Arc<AudioRecordingManager>>()
+        .is_some_and(|a| a.is_recording())
 }
 
 fn stop(app: &AppHandle, binding_id: &str, hotkey_string: &str) {
@@ -1720,6 +1812,113 @@ mod tests {
             state.on_processing_finished(),
             Some(Effect::Start { .. })
         ));
+    }
+
+    // handy-voice standby: a start by voice.
+
+    fn voice_session_started(t0: Instant) -> CoordinatorState {
+        let mut state = CoordinatorState::new();
+        assert_eq!(
+            state.on_voice_start(t0),
+            Some(Effect::Start {
+                binding_id: "transcribe".to_string(),
+                hotkey_string: "voice".to_string(),
+                voice: true,
+            })
+        );
+        state
+    }
+
+    #[test]
+    fn a_voice_start_when_idle_is_a_locked_recording() {
+        let mut state = voice_session_started(Instant::now());
+        assert!(state.is_recording_locked());
+        assert!(!state.is_settled());
+        // "Stop listening" and the idle timeout end it like any session.
+        assert!(matches!(state.on_end_session(), Some(Effect::Stop { .. })));
+        assert_eq!(state.stage, Stage::Processing);
+    }
+
+    #[test]
+    fn a_hotkey_start_is_not_a_voice_start() {
+        let mut state = CoordinatorState::new();
+        assert!(matches!(
+            state.on_input(input(ShortcutActivation::Toggle, true), Instant::now()),
+            Some(Effect::Start { voice: false, .. })
+        ));
+    }
+
+    #[test]
+    fn a_voice_start_is_refused_while_anything_runs() {
+        use ShortcutActivation::{PushToTalk, Toggle};
+        let t0 = Instant::now();
+        let mut dictation = CoordinatorState::new();
+        dictation.on_input(input(PushToTalk, true), t0);
+        let mut processing = session_started(t0);
+        processing.on_input(input(Toggle, true), t0 + ms(5_000));
+        for (mut state, what) in [
+            (dictation, "a held dictation"),
+            (session_started(t0), "a hotkey session"),
+            (voice_session_started(t0), "a voice session"),
+            (processing, "processing"),
+        ] {
+            let before = format!("{:?}", state.stage);
+            let locked = state.is_recording_locked();
+            assert!(state.on_voice_start(t0 + ms(6_000)).is_none(), "{what}");
+            assert_eq!(format!("{:?}", state.stage), before, "{what}");
+            assert_eq!(state.is_recording_locked(), locked, "{what}");
+            assert!(!state.is_settled(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_hotkey_press_ends_a_voice_session_in_every_mode() {
+        use ShortcutActivation::{HoldOrToggle, PushToTalk, Toggle};
+        for mode in [PushToTalk, Toggle, HoldOrToggle] {
+            let t0 = Instant::now();
+            let mut state = voice_session_started(t0);
+            assert!(matches!(
+                state.on_input(input(mode, true), t0 + ms(5_000)),
+                Some(Effect::Stop { .. })
+            ));
+            // Letting the key go again starts and stops nothing.
+            assert!(state.on_input(input(mode, false), t0 + ms(5_100)).is_none());
+            assert!(state.on_grace_expired().is_none());
+            assert!(state.on_processing_finished().is_none(), "{mode:?}");
+            assert!(state.is_settled());
+        }
+    }
+
+    #[test]
+    fn a_voice_start_that_fails_is_rolled_back() {
+        let t0 = Instant::now();
+        let mut state = voice_session_started(t0);
+        state.on_start_result(VOICE_BINDING, false);
+        assert!(state.is_settled());
+        assert!(state.on_voice_start(t0 + ms(1_000)).is_some(), "again");
+    }
+
+    /// The idle hook runs when the pipeline is free again, not while a
+    /// remembered press is about to start the next recording.
+    #[test]
+    fn standby_gets_the_microphone_back_once_per_return_to_idle() {
+        let mode = ShortcutActivation::Toggle;
+        let t0 = Instant::now();
+        let mut state = CoordinatorState::new();
+        let mut settled = vec![state.is_settled()];
+        state.on_input(input(mode, true), t0);
+        settled.push(state.is_settled());
+        state.on_input(input(mode, true), t0 + ms(1_000));
+        settled.push(state.is_settled());
+        state.on_input(input(mode, true), t0 + ms(1_500));
+        settled.push(state.is_settled());
+        assert!(state.on_processing_finished().is_some());
+        settled.push(state.is_settled());
+        state.on_input(input(mode, true), t0 + ms(3_000));
+        settled.push(state.is_settled());
+        assert!(state.on_processing_finished().is_none());
+        settled.push(state.is_settled());
+        assert_eq!(settled, [true, false, false, false, false, false, true]);
     }
 
     /// Push-to-talk: even a very short press stops on release — there is no
