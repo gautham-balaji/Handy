@@ -25,10 +25,12 @@ Design notes, test plans and the project's status live in
   auto-submit. The "send" rule uses this.
 - **"Jarvis" voice commands**: "Jarvis, scroll down" or "Jarvis, new tab" runs a small, fixed set of commands
   instead of pasting text, in a single recording and in session mode. See [Jarvis commands](#jarvis-commands).
+- **Hands-free standby**: Handy listens for "Hey Jarvis" while nobody is dictating, and starts a session when it
+  hears it. No hotkey needed. See [Standby](#standby).
 
 Everything is **off by default** and has no settings UI yet. With the settings off, Handy behaves as before.
 The settings are backend-only keys in Handy's `settings_store.json`: `voice_rules_enabled`,
-`session_mode_enabled`, `jarvis_enabled`, and the session tuning keys `session_silence_ms`,
+`session_mode_enabled`, `jarvis_enabled`, `standby_enabled`, and the session tuning keys `session_silence_ms`,
 `session_min_speech_ms`, `session_max_utterance_s`, `session_safety_timeout_s` and `session_focus_guard`.
 
 ## Turn it on
@@ -40,6 +42,7 @@ from the root of this repository:
 powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -On            # formatting + "send"
 powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Session -On   # session mode
 powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Jarvis -On    # Jarvis commands
+powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Standby -On   # standby ("Hey Jarvis")
 ```
 
 `-Off` turns any of them off again. The script edits `%APPDATA%\com.pais.handy\settings_store.json`, makes a
@@ -120,6 +123,104 @@ the key names, the scroll amounts, the arm time and the rate limits. See
 [docs/RULES-FILE.md](docs/RULES-FILE.md#jarvis-voice-commands). The design is in
 [docs/design/jarvis-commands.md](docs/design/jarvis-commands.md).
 
+## Standby
+
+In standby, Handy keeps the microphone open while nobody is dictating and waits for "Hey Jarvis". It is **off by
+default** (`standby_enabled`), for Windows and English only, and still being tested.
+
+**How it differs from a hotkey session.** A hotkey session starts when you press the hotkey and pastes everything
+you say. Standby listens all the time, pastes nothing, and acts only on the phrases below. The hotkey works as
+before while standby is on: it takes the microphone, and standby comes back when the dictation ends.
+
+**Turn it on.** Quit Handy, then run these from the root of this repository. The commands in standby need Jarvis
+commands to be on; "Hey Jarvis" and "Jarvis, stop listening" work without them.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Jarvis -On
+powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Standby -On
+```
+
+Standby starts the next time Handy starts. To turn it off, quit Handy and run the script with `-Standby -Off`.
+
+**What you can say:**
+
+| Say in standby                                          | Does                                                                          |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| "Hey Jarvis", or "Jarvis, start listening"              | Starts a session. **Wait for the start beep**, then dictate                   |
+| "Jarvis, stop listening"                                | Pauses standby and closes the microphone, until you resume it from the tray   |
+| "Jarvis, scroll down" (or up, "a little", "a lot")      | Scrolls the window under the mouse pointer                                    |
+| "Jarvis, switch window"                                 | Goes back to the window used most recently                                    |
+| "Jarvis, press" an arrow, page up, page down, home, end | Presses that key                                                              |
+| "Jarvis, stop"                                          | Releases Ctrl, Shift, Alt and Win                                             |
+| "Jarvis" alone                                          | Plays the arm beep; the next utterance can then be a command without "Jarvis" |
+
+These are the safe set. Any other command ("Jarvis, close tab", "Jarvis, press enter") plays a low error tone and
+does nothing, as does "Jarvis" followed by up to 4 words that match no command. Everything else is ignored. Each
+phrase must be the whole utterance: "Hey Jarvis, take a note: buy milk" does nothing.
+
+**A session started by voice** works like a hotkey session, and "stop listening" ends it and returns to standby. It
+starts whether or not session mode is on. It differs in two ways:
+
+- The word "send" is pasted as text and Handy's auto-submit is ignored, so no paste is followed by Enter. "Jarvis,
+  press enter" does work there, like every other command.
+- It ends by itself after 300 seconds with no speech.
+
+**Privacy.** The microphone is open for as long as standby listens. Speech that is not a wake phrase or a command is
+also turned into text, on this computer, to find out whether it is one, and is then discarded. Utterances longer than
+4.5 seconds are dropped without that step.
+
+- **Nothing heard in standby is saved:** no audio, no text, no history entry, and nothing goes to the transcription
+  hook or to post-processing.
+- **The log gets no words.** It gets codes ("standby paused", "session started") and, every 10 minutes, one line of
+  counters.
+- **A session is ordinary dictation,** so what you say in one is in Handy's history, as always.
+
+**How you can tell that it listens:**
+
+- a small "Standby" pill stays on the screen, even with Handy's overlay set to None;
+- the tray shows the recording icon, with the tooltip "Standby: listening for "Hey Jarvis"";
+- Windows shows its own microphone icon.
+
+If the pill cannot be shown, standby turns off. While it is paused, the microphone is closed (unless Handy's
+always-on microphone is on), the pill is gone, and the tray shows the normal icon with the tooltip "Standby paused".
+
+**Pause and resume.** The "Standby" item in the tray menu pauses and resumes it. A pause you made, by voice or from
+the tray, lasts until you click that item. With Handy's tray icon off there is nothing to click, and standby comes
+back only when Handy is restarted.
+
+Standby also pauses by itself and resumes when the cause is gone:
+
+| Pauses                                                              | By default | Key in `voice-rules.json`     |
+| ------------------------------------------------------------------- | ---------- | ----------------------------- |
+| while another app records from the default microphone, as in a call | on         | `standby_pause_when_mic_busy` |
+| during fullscreen games and presentations                           | on         | `standby_pause_fullscreen`    |
+| on battery                                                          | off        | `standby_pause_on_battery`    |
+| after a number of hours without a wake or a command                 | off        | `standby_max_hours`           |
+| while the computer is locked, and briefly after sleep               | always     | none                          |
+| while the microphone does not work                                  | always     | none                          |
+
+The one after a number of hours is the exception: it lasts until you resume. The phrases, the safe set and the limits
+are keys in the same file. See [docs/RULES-FILE.md](docs/RULES-FILE.md#hands-free-standby-still-being-tested).
+
+**Sounds.** Rising tones: standby listens (again). Falling tones: you paused it, it had to stop, or the microphone
+failed. The other automatic pauses are silent. One high tone is the arm beep, and one low tone means a command was
+refused or not understood.
+
+**Known limits:**
+
+- A video or a person that says "Hey Jarvis" as a sentence of its own starts a session, and the session pastes what it
+  hears into the focused window. The start beep and the overlay are the sign. Say "stop listening" or press the hotkey.
+- A program that always records, such as a noise-cancelling service, keeps standby paused.
+  `"standby_pause_when_mic_busy": false` turns that check off.
+- A program that records from a microphone other than the default one is not noticed.
+- Windows often does not report a fullscreen video in a browser as fullscreen, so standby keeps listening.
+- A microphone that is muted after standby has heard a sound goes unnoticed.
+- The speech model stays in memory while standby listens. What standby costs in CPU, memory and battery has not been
+  measured yet: see the
+  [measurement plan](docs/design/standby-wake.md#8-measurement-plan-the-point-of-stage-a).
+
+The design is in [docs/design/standby-wake.md](docs/design/standby-wake.md).
+
 ## Building
 
 A clone of this fork builds the same way as Handy (see `BUILD.md`): `bun install`, then `bun tauri dev`. The
@@ -131,4 +232,4 @@ rules engine is a path dependency of `src-tauri`, so it builds with the app. To 
 Early, for personal use. The voice rules pass their test plan in the dev build. Session mode is implemented
 behind its setting, but its voice test plan has not been fully run yet. Jarvis commands: implemented; manually
 tested by the author on one Windows 11 laptop in single-recording and session mode; other Windows setups and
-macOS/Linux untested.
+macOS/Linux untested. Standby: implemented, with unit tests; its manual test plan has not been run yet.
